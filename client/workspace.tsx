@@ -9,10 +9,16 @@ import { messages } from "./messages";
 export type PanelMode = "context" | "fleet" | "statistics";
 export interface PanelAgent { id: string; workspaceId?: string; title?: string | null; archivedAt?: string | null }
 const stateSchema = z.object({ agentId: z.string().optional() });
-const MAX_WORKSPACES = 128, MAX_PANEL_ACTIVATIONS = MAX_WORKSPACES * 4, MAX_INITIALIZED_AGENTS = 512;
-function remember<T>(map: Map<string, T>, key: string, value: T, limit: number) {
+const MAX_WORKSPACES = 128, MAX_PANEL_ACTIVATIONS = MAX_WORKSPACES * 4, MAX_INITIALIZED_WORKSPACES = 256;
+function remember<T>(map: Map<string, T>, key: string, value: T, limit: number): string[] {
   map.delete(key); map.set(key, value);
-  while (map.size > limit) map.delete(map.keys().next().value!);
+  const evicted: string[] = [];
+  while (map.size > limit) {
+    const oldest = map.keys().next().value!;
+    map.delete(oldest);
+    evicted.push(oldest);
+  }
+  return evicted;
 }
 
 /** Client-owned selection only. Session contents remain in the existing bounded data layer. */
@@ -21,11 +27,15 @@ export class WorkspacePanels {
   private selected = new Map<string, string>();
   private initialized = new Map<string, true>();
   private initializing = new Set<string>();
+  private activeAgentsByWorkspace = new Map<string, number>();
+  private uninitializedWorkspaces = new Set<string>();
   private listeners = new Set<() => void>();
   private workspaceListeners = new Map<string, Set<() => void>>();
   private workspaceRevisions = new Map<string, number>();
+  private workspaceTick = 0;
   private panelActivations = new Map<string, number>();
   private dirtyWorkspaces = new Set<string>();
+  private dirtyGlobal = false;
   private batchDepth = 0;
   private revision = 0;
 
@@ -54,25 +64,28 @@ export class WorkspacePanels {
     const key = `${workspaceId}:${mode}`;
     const next = (this.panelActivations.get(key) ?? 0) + 1;
     remember(this.panelActivations, key, next, MAX_PANEL_ACTIVATIONS);
-    this.notify(workspaceId);
+    this.notify(workspaceId, false);
   }
 
   private emitWorkspace(workspaceId: string) {
-    const next = (this.workspaceRevisions.get(workspaceId) ?? 0) + 1;
+    const next = ++this.workspaceTick;
     remember(this.workspaceRevisions, workspaceId, next, MAX_WORKSPACES);
     const bucket = this.workspaceListeners.get(workspaceId);
     if (bucket) for (const fn of bucket) fn();
   }
 
-  private notify(workspaceId?: string) {
+  private notify(workspaceId?: string, global = true) {
     if (!workspaceId) return;
     if (this.batchDepth > 0) {
       this.dirtyWorkspaces.add(workspaceId);
+      if (global) this.dirtyGlobal = true;
       return;
     }
-    this.revision++;
     this.emitWorkspace(workspaceId);
-    for (const fn of this.listeners) fn();
+    if (global) {
+      this.revision++;
+      for (const fn of this.listeners) fn();
+    }
   }
 
   batch(fn: () => void) {
@@ -80,14 +93,34 @@ export class WorkspacePanels {
     try { fn(); }
     finally {
       this.batchDepth--;
-      if (this.batchDepth === 0 && this.dirtyWorkspaces.size > 0) {
+      if (this.batchDepth === 0 && (this.dirtyWorkspaces.size > 0 || this.dirtyGlobal)) {
         const dirty = [...this.dirtyWorkspaces];
+        const emitGlobal = this.dirtyGlobal;
         this.dirtyWorkspaces.clear();
-        this.revision++;
+        this.dirtyGlobal = false;
         for (const workspaceId of dirty) this.emitWorkspace(workspaceId);
-        for (const listener of this.listeners) listener();
+        if (emitGlobal) {
+          this.revision++;
+          for (const listener of this.listeners) listener();
+        }
       }
     }
+  }
+
+  private syncWorkspaceUninitialized(workspaceId?: string) {
+    if (!workspaceId) return;
+    if ((this.activeAgentsByWorkspace.get(workspaceId) ?? 0) > 0 && !this.hasInitialized(workspaceId)) {
+      this.uninitializedWorkspaces.add(workspaceId);
+    } else {
+      this.uninitializedWorkspaces.delete(workspaceId);
+    }
+  }
+
+  private adjustActiveAgents(workspaceId: string, delta: 1 | -1) {
+    const next = (this.activeAgentsByWorkspace.get(workspaceId) ?? 0) + delta;
+    if (next > 0) this.activeAgentsByWorkspace.set(workspaceId, next);
+    else this.activeAgentsByWorkspace.delete(workspaceId);
+    this.syncWorkspaceUninitialized(workspaceId);
   }
 
   upsert(agent: PanelAgent) {
@@ -99,7 +132,13 @@ export class WorkspacePanels {
     };
     const prev = this.agents.get(next.id);
     if (prev && prev.workspaceId === next.workspaceId && prev.title === next.title && prev.archivedAt === next.archivedAt) return;
+    const prevActive = prev?.workspaceId && !prev.archivedAt ? prev.workspaceId : undefined;
+    const nextActive = next.workspaceId && !next.archivedAt ? next.workspaceId : undefined;
     this.agents.set(next.id, next);
+    if (prevActive !== nextActive) {
+      if (prevActive) this.adjustActiveAgents(prevActive, -1);
+      if (nextActive) this.adjustActiveAgents(nextActive, 1);
+    }
     if (prev?.workspaceId && prev.workspaceId !== next.workspaceId) this.notify(prev.workspaceId);
     this.notify(next.workspaceId);
   }
@@ -107,33 +146,41 @@ export class WorkspacePanels {
   remove(id: string) {
     const prev = this.agents.get(id);
     const removed = this.agents.delete(id);
-    this.initialized.delete(id);
-    this.initializing.delete(id);
-    if (removed) this.notify(prev?.workspaceId);
+    if (removed) {
+      if (prev?.workspaceId && !prev.archivedAt) this.adjustActiveAgents(prev.workspaceId, -1);
+      this.notify(prev?.workspaceId);
+    }
   }
 
   selection(workspaceId: string) { return this.selected.get(workspaceId); }
   select(workspaceId: string, agentId: string) {
     if (this.selected.get(workspaceId) === agentId) return;
     remember(this.selected, workspaceId, agentId, MAX_WORKSPACES);
-    this.notify(workspaceId);
+    this.notify(workspaceId, false);
   }
-  hasInitialized(agentId: string) { return this.initialized.has(agentId) || this.initializing.has(agentId); }
-  claim(agentId: string) {
-    if (this.hasInitialized(agentId)) return false;
-    this.initializing.add(agentId); return true;
+  hasInitialized(workspaceId: string) { return this.initialized.has(workspaceId) || this.initializing.has(workspaceId); }
+  hasUninitializedWorkspace() { return this.uninitializedWorkspaces.size > 0; }
+  claim(workspaceId: string) {
+    if (this.hasInitialized(workspaceId)) return false;
+    this.initializing.add(workspaceId);
+    this.syncWorkspaceUninitialized(workspaceId);
+    return true;
   }
-  complete(agentId: string) {
-    this.initializing.delete(agentId);
-    remember(this.initialized, agentId, true, MAX_INITIALIZED_AGENTS);
+  complete(workspaceId: string) {
+    this.initializing.delete(workspaceId);
+    const evicted = remember(this.initialized, workspaceId, true, MAX_INITIALIZED_WORKSPACES);
+    this.syncWorkspaceUninitialized(workspaceId);
+    for (const id of evicted) this.syncWorkspaceUninitialized(id);
   }
-  fail(agentId: string) {
-    this.initializing.delete(agentId);
+  fail(workspaceId: string) {
+    this.initializing.delete(workspaceId);
+    this.syncWorkspaceUninitialized(workspaceId);
   }
   clear() {
     this.agents.clear(); this.selected.clear(); this.initialized.clear(); this.initializing.clear();
+    this.activeAgentsByWorkspace.clear(); this.uninitializedWorkspaces.clear();
     this.listeners.clear(); this.workspaceListeners.clear(); this.workspaceRevisions.clear();
-    this.panelActivations.clear(); this.dirtyWorkspaces.clear();
+    this.panelActivations.clear(); this.dirtyWorkspaces.clear(); this.dirtyGlobal = false;
   }
 }
 
