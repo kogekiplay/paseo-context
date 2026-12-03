@@ -54,7 +54,8 @@ function sampleFold(now: number, member: number) {
         input: `*** Begin Patch\n*** Update File: ${path}\n@@\n-export const columns = 2;\n+export const columns = 3;\n*** End Patch`,
       }, at);
       else add("response_item", { ...call, type: "function_call", arguments: JSON.stringify(name === "read_file" ? { path }
-        : { cmd: step % 3 ? "npm run typecheck" : "npm test", workdir: "/demo/atlas" }) }, at);
+        : { cmd: step % 3 ? "npm run typecheck" : "npm test", workdir: "/demo/atlas",
+          description: step % 3 ? "Run project typecheck" : "Run test suite" }) }, at);
       add("response_item", { type: "function_call_output", call_id: id, output: name === "read_file"
         ? "export const columns = 2;\nexport const compactColumns = 1;" : "Process exited with code 0\nSample checks passed." }, at + 210 + (step % 3) * 60);
       message("assistant", "Verified the dashboard layout and request totals against sample data.", at + 500);

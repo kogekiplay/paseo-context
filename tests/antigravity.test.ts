@@ -9,7 +9,7 @@ import { antigravityArgs, antigravityConversationId, antigravityTaskResult, stri
 import { SessionReader } from "../server/reader";
 import { agentOf, ContextService } from "../server/service";
 import { UiRoutes } from "../server/ui-routes";
-import { nodeSeq } from "../server/upstream";
+import { nodeSeq, upstreamOf } from "../server/upstream";
 import { ContextFold } from "../server/fold";
 import { prefixedWorkflowResult } from "../server/workflow-result";
 import { antigravityImage } from "../server/images";
@@ -346,6 +346,37 @@ sqliteTest("uses exact provider timing and usage on Context, Statistics and Over
   await service.pricing.refresh();
   expect((await service.load(raw, paseo)).summary).toMatchObject({ costUsd: 510 / 1e6, costComplete: true });
   expect(refetch).not.toHaveBeenCalled();
+});
+
+sqliteTest("rejects contradictory SQLite timing until generator metadata supplies valid timing", async () => {
+  const { file, database, raw, service, paseo } = await fixture();
+  const db = databaseAt(database);
+  const timing = { 1: time(start), 8: time(start + 2200), 9: proto({ 2: 100, 3: 20 }) };
+  step(db, 1, 15, proto({ ...timing, 6: time(start - 100), 7: time(start + 2000) }));
+  step(db, 2, 15, proto({ ...timing, 7: time(start - 100) }));
+  await writeFile(file, jsonl(user(), planner(1, 0), planner(2, 0)));
+  const initial = await service.load(raw, paseo);
+  expect(initial.requests).toMatchObject([
+    { duration: 2000, providerTiming: { ttftInvalid: true, ttftMs: undefined, modelMs: 2000 } },
+    { time: start, duration: null, providerTiming: { end: undefined, modelMs: undefined } },
+  ]);
+  expect(initial.fold.meter.stats).toMatchObject({ ttftMs: 0, ttftSteps: 0 });
+  const [earlyFirst, earlyEnd] = upstreamOf(initial).head.requests;
+  expect(earlyFirst).toMatchObject({ output: 20, activeMs: 2000 });
+  expect(earlyFirst).not.toHaveProperty("tps");
+  expect(earlyEnd).not.toHaveProperty("activeMs");
+  expect(earlyEnd).not.toHaveProperty("tps");
+  const used = proto({ 3: 30 });
+  db.prepare("INSERT INTO gen_metadata VALUES (?, ?)").run(1, proto({ 1: proto({ 4: used }), 2: varint(1) }));
+  const usageOnly = await service.load(raw, paseo);
+  expect(usageOnly.requests[0]).toMatchObject({ usage: { output: 30 }, providerTiming: { ttftInvalid: true } });
+  expect(upstreamOf(usageOnly).head.requests[0]).not.toHaveProperty("tps");
+  generation(db, 2, 1, used, 500, 1500);
+  generation(db, 3, 2, used, 500, 1500);
+  const corrected = await service.load(raw, paseo);
+  expect(corrected.requests[0].providerTiming).not.toHaveProperty("ttftInvalid");
+  expect(corrected.fold.meter.stats).toMatchObject({ ttftMs: 1000, ttftSteps: 2 });
+  expect(upstreamOf(corrected).head.requests.map(({ tps }) => tps)).toEqual([20, 20]);
 });
 
 sqliteTest("falls back to step metadata and deduplicates a repeated provider response", async () => {

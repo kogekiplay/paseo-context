@@ -13,6 +13,7 @@ export class PageLoader {
   private generation = 0;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private pending: AbortController | null = null;
+  private pendingRefresh = false;
   constructor(private options: LoaderOptions) {}
   configure(target: PageTarget) {
     if (this.target?.agentId === target.agentId && this.target.mode === target.mode && this.target.preview === target.preview) return;
@@ -25,8 +26,12 @@ export class PageLoader {
     this.stopRead();
     if (visible) this.refresh();
   }
-  refresh() {
-    if (!this.visible || !this.target || this.pending) return;
+  refresh(queueIfPending = false) {
+    if (!this.visible || !this.target) return;
+    if (this.pending) {
+      if (queueIfPending) this.pendingRefresh = true;
+      return;
+    }
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
     const target = this.target, generation = this.generation;
@@ -40,11 +45,17 @@ export class PageLoader {
     }).finally(() => {
       if (generation !== this.generation) return;
       this.pending = null;
+      if (this.pendingRefresh) {
+        this.pendingRefresh = false;
+        this.refresh();
+        return;
+      }
       if (this.visible && !target.preview) this.timer = setTimeout(() => { this.timer = null; this.refresh(); }, this.options.interval ?? 5000);
     });
   }
   private stopRead() {
     this.generation++;
+    this.pendingRefresh = false;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
     this.pending?.abort(); this.pending = null;

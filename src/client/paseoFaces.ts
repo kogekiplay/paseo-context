@@ -184,6 +184,8 @@ export interface SessionPageFace {
     throughSeq: number
     beforeSeq?: number
     maxMessages?: number
+    seqs?: readonly number[]
+    revision?: number
   }, signal?: AbortSignal): Promise<unknown>
 }
 
@@ -359,6 +361,11 @@ export function openChildAsideVia(ctx: ClientCtx, address: SubagentAddressLike):
   )
 }
 
-export type ContentFetcher = (seq: number) => Promise<ConversationNodeLike | null>
+export type ContentFetcher = (seq: number, signal?: AbortSignal) => Promise<ConversationNodeLike | null>
 
-export type HeaderFetcher = (seq: number) => Promise<HeaderEpochContent | null>
+export type HeaderFetcher = (
+  seq: number,
+  seqs?: readonly number[],
+  revision?: number,
+  signal?: AbortSignal,
+) => Promise<HeaderEpochContent | null>

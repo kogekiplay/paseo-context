@@ -15,6 +15,12 @@ describe("Narrow-screen CSS, build seams, and preference locale contracts", () =
     expect(mobileCss).toContain(".pc-statistics > div > div:last-child > div");
     expect(mobileCss).toContain(".pc-statistics > div > div:last-child > button");
     expect(mobileCss).toContain("@container lc-card (max-width: 520px)");
+    expect(mobileCss).toContain(".lc-timeline-mods { max-width: 100%; flex-wrap: wrap; }");
+    expect(mobileCss).toContain(".lc-timeline-metric { margin-left: 0; max-width: 100%; flex-wrap: wrap; }");
+    expect(mobileCss).toContain(".lc-cmd-toggle-desc .lc-cmd-cmd { grid-column: 3 / 5; }");
+    expect(mobileCss).toContain(".lc-zoom-bar {");
+    expect(mobileCss).toContain("@media (pointer: coarse)");
+    expect(mobileCss).toContain(".lc-chartrow > .lc-zoom-chip { display: none; }");
 
     // Confirm StatsView renders the exact root -> [scroll, toolbar(span, div, button)] hierarchy.
     expect(statsView).toContain('<div className={css.root}');

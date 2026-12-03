@@ -1,5 +1,6 @@
 import type { Agent, Parts, Request } from "../shared/contracts";
 import type { ContextHeaders, ContextTimeline, ContextTimelineDetail, HeaderRecord, RequestRecord, SessionCostUsage, SurfaceNode } from "../shared/core/types";
+import { plausibleTpsOf } from "../shared/core/tps";
 import { attachTurnSpans } from "../shared/core/turnSpans";
 import type { LoadedSession } from "./service";
 import { toolKind } from "./normalize";
@@ -65,6 +66,12 @@ function eventsOf(fold: ContextFold, requests: readonly RequestRecord[]): Contex
 }
 
 const requestSeq = (r: Request) => r.seq ?? r.boundary * 10 + 1;
+function generationMsOf(modelMs: number | null | undefined, ttftMs?: number) {
+  if (modelMs == null || !Number.isFinite(modelMs) || modelMs <= 0) return null;
+  if (ttftMs === undefined) return modelMs;
+  return Number.isFinite(ttftMs) && ttftMs >= 0 && ttftMs < modelMs ? modelMs - ttftMs : null;
+}
+
 export type Loaded = LoadedSession;
 export function upstreamOf(data: Loaded, graph = false): { head: ContextTimeline; headers: ContextHeaders } {
   const { summary: s, fold } = data;
@@ -87,23 +94,34 @@ export function upstreamOf(data: Loaded, graph = false): { head: ContextTimeline
     }),
   })) };
   const turnSteps = new Map<number, number>();
-  const current = currentOf(s.parts), requests = graph ? [] : data.requests.map((r) => {
+  const positioned = data.requests.filter((r) => !r.usageOnly);
+  const ordered = !graph && positioned.some((r, index) => index > 0 && requestSeq(r) < requestSeq(positioned[index - 1]))
+    ? positioned.sort((a, b) => requestSeq(a) - requestSeq(b)) : positioned;
+  const current = currentOf(s.parts), requests = graph ? [] : ordered.map((r) => {
     const step = (turnSteps.get(r.turn) ?? 0) + 1;
     turnSteps.set(r.turn, step);
     const output = hasUsage ? observedUsage(r, "output") : null;
     const cacheRead = hasUsage ? observedUsage(r, "cacheRead") : null;
+    let tps: number | null = null;
+    if (output !== null && output > 0) {
+      const provider = r.providerTiming;
+      const genMs = provider?.ttftInvalid || r.estimatedTtftInvalid ? null
+        : provider?.modelMs !== undefined ? generationMsOf(provider.modelMs, provider.ttftMs)
+        : r.estimatedModelMs !== undefined ? generationMsOf(r.estimatedModelMs, r.estimatedTtftMs)
+        : generationMsOf(r.duration);
+      if (genMs !== null) tps = plausibleTpsOf(output / (genMs / 1_000));
+    }
     return {
-      ...currentOf(r.parts), seq: requestSeq(r), time: r.time, turn: r.turn, step,
+      ...currentOf(r.parts), seq: requestSeq(r), time: r.time > 0 ? r.time : r.usageAt ?? r.time, turn: r.turn, step,
       ...(hasUsage && usageSourceOf(r, "input") === "reported" ? { prompt: r.usage.input } : {}),
       ...(output === null ? {} : { output }), ...(cacheRead === null ? {} : { cacheRead }),
+      ...(tps === null ? {} : { tps }),
       ...(hasUsage && r.usageSources ? { usageSources: r.usageSources } : {}),
       ...(r.duration === null ? {} : { activeMs: r.duration }),
     };
   });
-  if (requests.some((row, index) => index > 0 && row.seq < requests[index - 1].seq)) {
-    requests.sort((a, b) => a.seq - b.seq);
-  }
-  const last = data.requests.at(-1), cost = hasUsage ? costOf(s.agent.provider, data.requests) : undefined;
+  const lastSeq = graph ? positioned.reduce((max, r) => Math.max(max, requestSeq(r)), 0) : requests.at(-1)?.seq ?? 0;
+  const cost = hasUsage ? costOf(s.agent.provider, data.requests) : undefined;
   const hasTiming = fold.hasToolTiming || s.source !== "timeline" &&
     (s.agent.provider !== "antigravity" || s.modelMs > 0 || (s.ttftMs ?? 0) > 0);
   const head: ContextTimeline = {
@@ -111,7 +129,7 @@ export function upstreamOf(data: Loaded, graph = false): { head: ContextTimeline
     ...(s.contextWindow === null ? {} : { contextWindow: s.contextWindow }),
     ...(s.maxOutput === null ? {} : { maxOutputTokens: s.maxOutput }),
     current, nodes, archive, droppedNodes: 0, requests,
-    last: { seq: last ? requestSeq(last) : 0, total: current.total,
+    last: { seq: lastSeq, total: current.total,
       ...(s.contextTokens === null ? {} : { prompt: s.contextTokens, contextSource: s.contextSource }) },
     humanInputs: s.humanInputs, answers: fold.nodes.filter((n) => n.category === "assistant" && !n.replayed).length,
     images: s.images, generatedReasoning: s.usage.reasoning, generatedAnswerTokens: Math.max(0, s.usage.output - s.usage.reasoning),
@@ -122,10 +140,13 @@ export function upstreamOf(data: Loaded, graph = false): { head: ContextTimeline
       skills: s.skills.reduce((n, t) => n + t.count, 0), events: fold.events.length,
       modelSwitches: fold.events.filter((e) => e.kind === "model").length },
     events: graph ? [] : eventsOf(fold, requests),
-    systems: graph ? [] : fold.nodes.filter((n) => n.category === "system").map((n) => ({ seq: nodeSeq(fold, n.id), time: n.time, tokens: n.tokens })),
+    systems: graph ? [] : fold.nodes.filter((n) => n.category === "system")
+      .map((n) => ({ seq: nodeSeq(fold, n.id), time: n.time, tokens: n.tokens,
+        ...(n.gone === undefined ? {} : { gone: n.goneSeq ?? n.gone * 10 + 1 }) })),
     fileOps: graph ? [] : fold.files.map((f) => ({ seq: nodeSeq(fold, f.id), path: f.path, kind: f.kind === "image" ? "read" : f.kind,
       tool: toolKind(f.tool), time: f.time, err: f.error, added: f.added, removed: f.removed })),
     commands: graph ? [] : fold.commands.map((c) => ({ seq: nodeSeq(fold, c.id), time: c.time, tool: toolKind(c.tool), cmd: c.command, cwd: c.cwd || s.agent.cwd,
+      ...(c.description ? { description: c.description } : {}),
       start: c.time, ...(c.duration === null ? {} : { end: c.time + c.duration }), status: c.status,
       ...(c.exit === null ? {} : { exit: c.exit }), err: c.status === "failed",
       ...(c.outputNode === null ? {} : { resultSeq: nodeSeq(fold, c.outputNode) }) })),

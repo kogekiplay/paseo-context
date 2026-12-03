@@ -3,7 +3,8 @@ import { scopeSchema } from "../shared/contracts";
 import { assemble } from "../shared/core/assemble";
 import { incrementOf } from "../shared/core/increment";
 import { contextDeltaOf } from "../shared/core/delta";
-import { ContextService, agentOf } from "./service";
+import type { RecentFacts } from "../shared/core/types";
+import { ContextService, agentOf, type LoadedSession } from "./service";
 import { detailOf, nodeSeq, rowOf, upstreamOf } from "./upstream";
 import { count, record, text } from "./value";
 import { Metadata } from "./metadata";
@@ -21,6 +22,9 @@ import { dayKeyOf, startOfDayKey } from "../shared/core/days";
 import { historyPage, historyPart } from "./history";
 
 const MAX_IMAGE_THUMB_REQUEST_BYTES = 6 * 1024 * 1024;
+const MAX_SYSTEM_HISTORY_SEQS = 512;
+// Upstream facts uses its default maxRequestSteps as both the cap and fallback.
+const RECENT_TAIL_MAX = 1500;
 
 export class UiRoutes {
   private metadata: Metadata;
@@ -40,6 +44,19 @@ export class UiRoutes {
   private async load(id: string, paseo: PaseoApi) {
     const data = await this.service.load(await this.service.agent(id, paseo), paseo);
     return { ...data, ...this.project(data) };
+  }
+  private async systemHistory(data: LoadedSession, seq: number, ids: number[], requested = ids.length) {
+    const truncated = requested > MAX_SYSTEM_HISTORY_SEQS;
+    if (ids.length === 0 && !truncated) return { records: [] };
+    let content = "";
+    if (ids.length > 0) {
+      const bodies = await this.service.contents(data, ids);
+      content = ids.map((id) => bodies.get(id)?.trim() ?? "").filter(Boolean).join("\n\n");
+    }
+    return { records: [{ event: { type: "system/message", seq, data: {
+      message: { content: [{ type: "text", text: content }] },
+      ...(truncated ? { truncated: true, requested, returned: ids.length } : {}),
+    } } }] };
   }
   rpc(route: string, input: unknown, paseo: PaseoApi) {
     return this.handle(route, input, paseo, "rpc");
@@ -93,7 +110,23 @@ export class UiRoutes {
       if (typeof body.revision === "number" && body.revision !== data.revision) {
         throw new Error("Context revision changed; refresh the session and retry");
       }
-      const seq = count(body.throughSeq), epoch = data.fold.toolEpochs.find((epoch) => epoch.seq === seq);
+      const seq = count(body.throughSeq);
+      if (Array.isArray(body.seqs)) {
+        const requested = new Set<number>();
+        const seqs = new Set<number>();
+        for (const member of body.seqs) {
+          if (typeof member !== "number" || !Number.isInteger(member) || member <= 0) continue;
+          requested.add(member);
+          if (seqs.size < MAX_SYSTEM_HISTORY_SEQS) seqs.add(member);
+        }
+        if (seqs.size === 0) return { records: [] };
+        const ids = data.fold.nodes
+          .filter((node) => node.category === "system" && seqs.has(nodeSeq(data.fold, node.id)))
+          .sort((a, b) => nodeSeq(data.fold, a.id) - nodeSeq(data.fold, b.id))
+          .map((node) => node.id);
+        return this.systemHistory(data, seq, ids, requested.size);
+      }
+      const epoch = data.fold.toolEpochs.find((epoch) => epoch.seq === seq);
       if (epoch) {
         const bodies = await this.service.contents(data, epoch.nodeIds);
         const tools = epoch.nodeIds.map((nodeId) => {
@@ -104,6 +137,7 @@ export class UiRoutes {
       }
       const node = data.fold.nodes.find((node) => nodeSeq(data.fold, node.id) === seq);
       if (!node) return { records: [] };
+      if (node.category === "system") return this.systemHistory(data, seq, [node.id]);
       const command = data.fold.commands.find((command) => command.outputNode === node.id);
       const call = node.category === "tool" || node.category === "skill"
         ? command ? data.fold.nodes[command.id] : (node.callId ? data.fold.nodes.find((n) => n.callId === node.callId && n.category === "calls") : undefined)
@@ -121,8 +155,7 @@ export class UiRoutes {
       // Other native normalizers represent inline image data in its own block.
       const blocks = !images.length || data.agent.provider === "antigravity" && content
         ? [{ type: "text", text: content }, ...images] : images;
-      if (node.category === "system") records.push(ev("system/message", { message: { content: [{ type: "text", text: content }] } }));
-      else if (node.category === "tools") {
+      if (node.category === "tools") {
         let tool: unknown; try { tool = JSON.parse(content); } catch { tool = { name: node.title, description: content }; }
         records.push(ev("request/header", { header: { tools: [tool] } }));
       } else if (node.category === "tool" || node.category === "skill") {
@@ -201,7 +234,14 @@ export class UiRoutes {
       const parts: Record<string, unknown> = {};
       for (const part of wanted) {
         if (part === "head") parts.head = head;
-        else if (part === "series" || part === "requests") parts[part] = head.requests;
+        else if (part === "recent") {
+          const rawTail = record(body.window).requestsTail;
+          const tail = typeof rawTail === "number" && Number.isFinite(rawTail)
+            ? Math.min(RECENT_TAIL_MAX, Math.max(1, Math.floor(rawTail))) : RECENT_TAIL_MAX;
+          const requests = head.requests.slice(-tail);
+          const from = requests.length > 0 ? requests[0].seq : Number.POSITIVE_INFINITY;
+          parts.recent = { requests, events: head.events.filter((event) => event.seq > from) } satisfies RecentFacts;
+        } else if (part === "series" || part === "requests") parts[part] = head.requests;
         else if (part === "nodes") parts.nodes = { nodes: head.nodes, archive: head.archive, droppedNodes: 0 };
         else if (part === "events") parts.events = head.events;
         else if (part === "files") parts.files = { fileOps: head.fileOps ?? [] };
@@ -236,11 +276,11 @@ export class UiRoutes {
       pick: field === "cmds" ? "programs" : field, name: text(pick.name),
     });
     const index = count(body.page);
-    const { data, revision, coverage, refreshing, refreshFailed } = await this.service.overviewForScreen(scope, index * 24, paseo, text(body.revision));
+    const { data, revision, today, coverage, refreshing, refreshFailed } = await this.service.overviewForScreen(scope, index * 24, paseo, text(body.revision));
     if (!data) return { ok: true, value: { revision, refreshing, refreshFailed, unchanged: true } };
     const part = text(body.part), state = { revision, refreshing, refreshFailed, partial: coverage.running, pricingReady: true };
     const tokenParts = Object.entries(data.parts).map(([key, value]) => ({ key: key === "reasoning" ? "thinking" : key === "assistant" ? "answers" : key === "calls" ? "toolCalls" : key, value }));
-    if (part === "days") return { ok: true, value: { ...state, today: dayKeyOf(Date.now()), days: data.days.map((d) => ({ key: d.day, tokens: d.tokens, sessions: d.sessions, costUsd: d.costUsd })) } };
+    if (part === "days") return { ok: true, value: { ...state, today, days: data.days.map((d) => ({ key: d.day, tokens: d.tokens, sessions: d.sessions, costUsd: d.costUsd })) } };
     if (part === "summary") return { ok: true, value: { ...state, summary: {
       sessions: data.total, sessionsTotal: data.scanned, sessionsArchived: data.sessionsArchived, archivedScoped: data.archivedScoped,
       tokens: data.tokens, turns: data.turns, costUsd: data.costUsd, costSessions: data.costSessions,

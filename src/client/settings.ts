@@ -1,4 +1,4 @@
-import type { BalanceSource, DefaultDeltaBase, DefaultFileSort, DefaultGranularity, DefaultDurationCurve, DefaultOverviewRange, DefaultPlacement, DefaultToolSort, DefaultTimelineMode, FleetTab, InsightsEntry, OverviewAutoSteps, SettingsField } from '../shared/types'
+import type { BalanceSource, DefaultDeltaBase, DefaultFileSort, DefaultGranularity, DefaultOverviewRange, DefaultPlacement, DefaultToolSort, DefaultTimelineMode, FleetTab, InsightsEntry, OverviewAutoSteps, SettingsField } from '../shared/types'
 
 export type { DefaultDeltaBase, DefaultFileSort, DefaultToolSort, SettingsField } from '../shared/types'
 
@@ -26,7 +26,6 @@ export interface SettingsState {
   toolSort: DefaultToolSort
   fileSort: DefaultFileSort
   insightsEntry: InsightsEntry
-  durationCurve: DefaultDurationCurve
   overviewAutoSteps: OverviewAutoSteps
   overviewRange: DefaultOverviewRange
   fleetTab: FleetTab
@@ -43,7 +42,6 @@ export interface ContextSettings {
   defaultToolSort(): DefaultToolSort
   defaultFileSort(): DefaultFileSort
   insightsEntry(): InsightsEntry
-  defaultDurationCurve(): DefaultDurationCurve
   overviewAutoSteps(): OverviewAutoSteps
   defaultOverviewRange(): DefaultOverviewRange
   fleetTab(): FleetTab
@@ -60,12 +58,13 @@ type Prefs = {
   toolSort?: DefaultToolSort
   fileSort?: DefaultFileSort
   insightsEntry?: InsightsEntry
-  durationCurve?: DefaultDurationCurve
   overviewAutoSteps?: OverviewAutoSteps
   overviewRange?: DefaultOverviewRange
   fleetTab?: FleetTab
   balanceSource?: BalanceSource
 }
+
+type GatePrefs = Pick<Prefs, 'placement' | 'insightsEntry' | 'fleetTab' | 'balanceSource'>
 
 function prefsOf(value: unknown): Prefs {
   if (value === null || typeof value !== 'object') return {}
@@ -78,7 +77,6 @@ function prefsOf(value: unknown): Prefs {
     ...(v.defaultToolSort === 'size' || v.defaultToolSort === 'count' || v.defaultToolSort === 'name' ? { toolSort: v.defaultToolSort } : {}),
     ...(v.defaultFileSort === 'count' || v.defaultFileSort === 'lines' || v.defaultFileSort === 'latest' || v.defaultFileSort === 'path' || v.defaultFileSort === 'name' ? { fileSort: v.defaultFileSort } : {}),
     ...(v.insightsEntry === 'show' || v.insightsEntry === 'hide' ? { insightsEntry: v.insightsEntry } : {}),
-    ...(v.defaultDurationCurve === 'show' || v.defaultDurationCurve === 'hide' ? { durationCurve: v.defaultDurationCurve } : {}),
     ...(v.overviewAutoSteps === '100' || v.overviewAutoSteps === '200' || v.overviewAutoSteps === '300' || v.overviewAutoSteps === 'off' ? { overviewAutoSteps: v.overviewAutoSteps } : {}),
     ...(v.defaultOverviewRange === 'today' || v.defaultOverviewRange === '7d' || v.defaultOverviewRange === '30d' ? { overviewRange: v.defaultOverviewRange } : {}),
     ...(v.fleetTab === 'show' || v.fleetTab === 'hide' ? { fleetTab: v.fleetTab } : {}),
@@ -87,7 +85,7 @@ function prefsOf(value: unknown): Prefs {
 }
 
 export function createContextSettings(): ContextSettings {
-  let state: SettingsState = { status: 'loading', placement: 'all', granularity: 'step', mode: 'total', deltaBase: 'step', toolSort: 'count', fileSort: 'lines', insightsEntry: 'show', durationCurve: 'show', overviewAutoSteps: '100', overviewRange: '30d', fleetTab: 'show', balanceSource: 'account', writable: false }
+  let state: SettingsState = { status: 'loading', placement: 'all', granularity: 'step', mode: 'total', deltaBase: 'step', toolSort: 'count', fileSort: 'lines', insightsEntry: 'show', overviewAutoSteps: '100', overviewRange: '30d', fleetTab: 'show', balanceSource: 'account', writable: false }
   let scope: SettingsScopeLike | undefined
   const listeners = new Set<() => void>()
   const unchanged = (a: SettingsState, b: SettingsState): boolean =>
@@ -97,7 +95,7 @@ export function createContextSettings(): ContextSettings {
     state = next
     for (const listener of listeners) listener()
   }
-  const sync = (bound: SettingsScopeLike): { placement?: DefaultPlacement; insightsEntry?: InsightsEntry; fleetTab?: FleetTab; balanceSource?: BalanceSource } => {
+  const sync = (bound: SettingsScopeLike): GatePrefs => {
     const snap = bound.getSnapshot()
     let prefs: Prefs = {}
     let raw: Record<string, unknown> | undefined
@@ -114,14 +112,18 @@ export function createContextSettings(): ContextSettings {
       toolSort: prefs.toolSort ?? state.toolSort,
       fileSort: prefs.fileSort ?? state.fileSort,
       insightsEntry: prefs.insightsEntry ?? (raw?.insightsEntry === undefined ? state.insightsEntry : 'show'),
-      durationCurve: prefs.durationCurve ?? (raw?.defaultDurationCurve === undefined ? state.durationCurve : 'show'),
       overviewAutoSteps: prefs.overviewAutoSteps ?? (raw?.overviewAutoSteps === undefined ? state.overviewAutoSteps : '100'),
       overviewRange: prefs.overviewRange ?? (raw?.defaultOverviewRange === undefined ? state.overviewRange : '30d'),
       fleetTab: prefs.fleetTab ?? (raw?.fleetTab === undefined ? state.fleetTab : 'show'),
       balanceSource: prefs.balanceSource ?? (raw !== undefined ? 'account' : state.balanceSource),
       writable: snap.writable,
     })
-    return { placement: prefs.placement, insightsEntry: prefs.insightsEntry, fleetTab: prefs.fleetTab, balanceSource: prefs.balanceSource }
+    return {
+      placement: prefs.placement,
+      insightsEntry: prefs.insightsEntry,
+      fleetTab: prefs.fleetTab,
+      balanceSource: prefs.balanceSource,
+    }
   }
   return {
     store: {
@@ -138,7 +140,6 @@ export function createContextSettings(): ContextSettings {
     defaultToolSort: () => state.toolSort,
     defaultFileSort: () => state.fileSort,
     insightsEntry: () => state.insightsEntry,
-    defaultDurationCurve: () => state.durationCurve,
     overviewAutoSteps: () => state.overviewAutoSteps,
     defaultOverviewRange: () => state.overviewRange,
     fleetTab: () => state.fleetTab,

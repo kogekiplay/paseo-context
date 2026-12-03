@@ -90,7 +90,7 @@ npm run build
 
 `src/client` and `src/shared` preserve the upstream layout. `web/` builds the original DOM UI and its bridge; `client/` contains the Paseo wrapper; `server/` contains native log/SDK adapters; `shared/core/` contains reusable upstream algorithms for the daemon.
 
-The public GitHub fork retains upstream history. The current baseline is **v0.87.1 (`fa98a621e7aabdebdb04fc935221a4ba5bf72883`)**. See [docs/UPSTREAM.md](docs/UPSTREAM.md) for merging updates.
+The public GitHub fork retains upstream history. The current baseline is **v0.90.1 (`5d8f87c6e0ad5cee8148a91c57f9a614bac6e8c7`)**. See [docs/UPSTREAM.md](docs/UPSTREAM.md) for merging updates.
 
 ## License
 

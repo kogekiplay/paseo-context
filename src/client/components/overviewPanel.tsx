@@ -4,7 +4,7 @@ import { formatCost, toCurrency, type CostCurrency } from '../cost'
 import { RING_COLOR } from '../categories'
 import { fmt } from '../format'
 import {
-  currentSessionOf, dayRangeWindow, rangeWindowOf, UNGROUPED_KEY,
+  currentSessionOf, dayRangeWindow, UNGROUPED_KEY,
   type DayRange, type DayTotals, type OverviewCoverage, type OverviewRange, type OverviewSort,
   type TallyField, type TallyStat,
 } from '../overview'
@@ -15,7 +15,7 @@ import { openPluginSettings, openSessionVia, seatKeyOf, type ClientCtx } from '.
 import { readSkillCatalog } from '../skills'
 import type { ContextSettings } from '../settings'
 import type { SkillInfo } from '../../shared/types'
-import { dayKeyOf } from '../../shared/days'
+import { daysBackOf, shiftDayKey } from '../../shared/days'
 import type { ViewKit } from '../viewkit'
 import { makeBalanceCapsule } from './balanceCapsule'
 import { ClearableInput } from './clearableInput'
@@ -117,7 +117,6 @@ export function makeOverviewPanel(
     useEffect(() => { setPage(0) }, [preset, custom, coverage, day, query, group, pick, sort])
 
     const currency = activeCurrency()
-    const nowMinute = Math.floor(Date.now() / 60_000) * 60_000
     const nowForCards = Date.now()
     const hostRange = useMemo<HostRange>(() => {
       const window = custom === null ? null : dayRangeWindow(custom)
@@ -141,6 +140,7 @@ export function makeOverviewPanel(
     const daysScope = useMemo<OverviewScope>(() => ({ coverage }), [coverage])
     const summaryState = useOverviewSummary(summaryScope, true)
     const daysState = useOverviewDays(daysScope, true)
+    const hostToday = daysState.data?.today ?? todayKey()
     const pageState = useOverviewPage({
       part: 'page',
       scope: listScope,
@@ -158,11 +158,11 @@ export function makeOverviewPanel(
       || (pageState.error && pageState.data === null)
       || (backfill !== null && !backfill.running && backfill.covered === 0 && backfill.total > 0)
     const summary: OverviewSummary | null = waitingForFirstSession ? null : summaryState.data?.summary ?? null
-    const fallbackWindow = (custom !== null ? dayRangeWindow(custom) : null) ?? rangeWindowOf(preset, nowMinute)
-    const today = daysState.data?.today ?? todayKey()
-    const spanFrom = summary?.window?.from ?? day ?? dayKeyOf(fallbackWindow.start)
-    const spanTo = summary?.window?.to ?? day ?? (fallbackWindow.end === null ? today : dayKeyOf(fallbackWindow.end))
-    const span = spanFrom !== null && spanTo !== null ? { from: spanFrom, to: spanTo } : null
+    const fallbackFrom = custom !== null ? custom.from : shiftDayKey(hostToday, -daysBackOf(preset))
+    const fallbackTo = custom !== null ? custom.to : hostToday
+    const spanFrom = summary?.window?.from ?? day ?? fallbackFrom
+    const spanTo = summary?.window?.to ?? day ?? fallbackTo
+    const span = spanFrom !== null ? { from: spanFrom, to: spanTo } : null
     const fold = foldStateOf(backfill)
     const unreadable = backfill?.unreadable ?? 0
     const failedCount = backfill?.failed ?? 0
@@ -292,7 +292,7 @@ export function makeOverviewPanel(
                   value={span}
                   picked={custom !== null}
                   onChange={(next) => { setCustom(next) }}
-                  today={today}
+                  today={hostToday}
                   locale={activeLocale()}
                 />
                 <div className="lc-gran lc-ov-range" role="group" aria-label={t('ov.range.label')}>
@@ -347,7 +347,7 @@ export function makeOverviewPanel(
                       <span className="lc-stat-sub">{summary === null ? '—' : t('ov.kpi.wallSub', { n: fmt(summary.windowTiming.calls) })}</span>
                     </div>
                   </div>
-                  <OverviewUsage days={days} currency={currency} today={today} pending={daysLoading} />
+                  <OverviewUsage days={days} currency={currency} today={hostToday} pending={daysLoading} />
                   <div className="lc-card lc-ov-heat-card">
                     <div className="lc-card-title">
                       <span className="lc-card-title-text">
@@ -369,7 +369,7 @@ export function makeOverviewPanel(
                         </div>
                       </span>
                     </div>
-                    <Heatmap days={days} metric={metric} selected={day} onSelect={setDay} today={today} pending={daysLoading} />
+                    <Heatmap days={days} metric={metric} selected={day} onSelect={setDay} today={hostToday} pending={daysLoading} />
                   </div>
                 </div>
                 <div className="lc-ov-stats">

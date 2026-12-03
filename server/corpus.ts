@@ -1,5 +1,5 @@
 import { categories, emptyParts, type Parts, type Request, type Scope, type Summary, type Tally } from "../shared/contracts";
-import { dayKeyOf, shiftDayKey, startOfDayKey } from "../shared/core/days";
+import { dayKeyOf, daysBackOf, shiftDayKey, startOfDayKey } from "../shared/core/days";
 import { usageSourceOf } from "../shared/usage";
 import { scopedIntervals, sumTiming, unionMs } from "./timing";
 import { stringBytes } from "./value";
@@ -168,8 +168,8 @@ export function aggregateScope(all: Summary[], shards: ReadonlyMap<string, Reque
   const today = dayKeyOf(now) ?? "";
   const day = startOfDayKey(scope.day) === null ? "" : scope.day;
   const from = day || (scope.range === "custom" ? scope.start : scope.range === "all" ? ""
-    : shiftDayKey(today, -(scope.range === "today" ? 0 : scope.range === "7d" ? 6 : 29)) ?? "");
-  const to = day || (scope.range === "custom" ? scope.end : "");
+    : shiftDayKey(today, -daysBackOf(scope.range)) ?? "");
+  const to = day || (scope.range === "custom" ? scope.end : scope.range === "all" ? "" : today);
   const start = startOfDayKey(from) ?? 0;
   const end = startOfDayKey(shiftDayKey(to, 1) ?? "") ?? Infinity;
   const within = (at: number) => at >= start && at < end;

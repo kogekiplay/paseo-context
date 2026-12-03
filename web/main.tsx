@@ -10,6 +10,7 @@ import { makeAgentHeads } from "../src/client/agentHeads";
 import { createContextSettings } from "../src/client/settings";
 import { watchHistoryFaces } from "../src/client/historyPage";
 import { DICTS } from "../src/client/i18n";
+import { subscribeInvalidations } from "../src/client/invalidation";
 import { disposeRetention } from "../src/client/retention";
 import { modalStoreOf } from "../src/client/modalStore";
 import { makeRichText } from "../src/client/components/richText";
@@ -73,7 +74,7 @@ type State = {
 };
 
 const CONTEXT_PREVIEW_KEYS = [
-  "defaultGranularity", "defaultTimelineMode", "defaultTrendMode", "defaultDurationCurve",
+  "defaultGranularity", "defaultTimelineMode", "defaultTrendMode",
   "overviewAutoSteps", "defaultDeltaBase", "defaultToolSort", "defaultFileSort",
 ] as const;
 
@@ -384,6 +385,11 @@ window.addEventListener("pagehide", () => {
   root.unmount();
   disposeRetention(); listeners.clear();
 });
+cleanups.push(subscribeInvalidations((event) => {
+  if (stopped || event.kind !== "sessions") return;
+  if (event.sessionId !== undefined && event.sessionId !== state.current) return;
+  loader.refresh(true);
+}));
 cleanups.push(watchBackfillMotion(rootNode));
 root.render(<><App /><ImagePreview /><div id="pc-error" role="status" /></>);
 (globalThis as any).__PASEO_CONTEXT_BOOTED__ = true;

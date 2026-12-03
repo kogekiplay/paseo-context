@@ -4,18 +4,18 @@ import type { Translate } from '../i18n'
 
 export type FetchMissState = 'idle' | 'loading' | 'absent' | 'failed'
 
-export interface FetchOnMiss<T> {
-  values: Map<number, T>
+export interface FetchOnMiss<T, K extends number | string = number> {
+  values: Map<K, T>
   state: FetchMissState
   retry: () => void
 }
 
-type Fetcher<T> = (key: number) => Promise<T | null>
+type Fetcher<T, K extends number | string = number> = (key: K, signal?: AbortSignal) => Promise<T | null>
 
-interface MissStore<T> {
+interface MissStore<T, K extends number | string = number> {
   scope: string
-  fetcher: Fetcher<T> | undefined
-  values: Map<number, T>
+  fetcher: Fetcher<T, K> | undefined
+  values: Map<K, T>
   state: FetchMissState
 }
 
@@ -25,14 +25,14 @@ const RETRY_LIMIT = 3
 
 const MISS_VALUES_SCOPE = 'contentMissValues'
 
-export function useFetchOnMiss<T>(
-  key: number | null,
-  fetcher: Fetcher<T> | undefined,
+export function useFetchOnMiss<T, K extends number | string = number>(
+  key: K | null,
+  fetcher: Fetcher<T, K> | undefined,
   warn: string,
   scope?: string,
-): FetchOnMiss<T> {
+): FetchOnMiss<T, K> {
   const scopeKey = scope ?? ''
-  const [store, setStore] = useState<MissStore<T>>(() => ({ scope: scopeKey, fetcher, values: new Map(), state: 'idle' }))
+  const [store, setStore] = useState<MissStore<T, K>>(() => ({ scope: scopeKey, fetcher, values: new Map(), state: 'idle' }))
   if (store.scope !== scopeKey || store.fetcher !== fetcher) {
     setStore({ scope: scopeKey, fetcher, values: new Map(), state: 'idle' })
   }
@@ -41,11 +41,14 @@ export function useFetchOnMiss<T>(
     if (key === null || fetcher === undefined || store.values.has(key)) return undefined
     let live = true
     let timer: ReturnType<typeof setTimeout> | null = null
+    let active: AbortController | null = null
     let failures = 0
     const attemptRead = (): void => {
+      const controller = new AbortController()
+      active = controller
       setStore(prev => ({ ...prev, state: 'loading' }))
-      fetcher(key).then((value) => {
-        if (!live) return
+      fetcher(key, controller.signal).then((value) => {
+        if (!live || controller.signal.aborted) return
         if (value === null) {
           setStore(prev => ({ ...prev, state: 'absent' }))
           return
@@ -57,7 +60,7 @@ export function useFetchOnMiss<T>(
           return { ...prev, values, state: 'idle' }
         })
       }, (error: unknown) => {
-        if (!live) return
+        if (!live || controller.signal.aborted) return
         console.warn(warn, error)
         failures++
         if (failures > RETRY_LIMIT) {
@@ -70,6 +73,7 @@ export function useFetchOnMiss<T>(
     attemptRead()
     return () => {
       live = false
+      active?.abort()
       if (timer !== null) clearTimeout(timer)
     }
   }, [key, fetcher, scopeKey, store.values, attempt])

@@ -926,8 +926,13 @@ const stores = makeRetentionCache<string, DetailStore>('detailStores', {
 })
 
 subscribeInvalidations((event) => {
-  if (event.kind !== 'pricing') return
-  stores.forEach((store) => { store.refresh() })
+  if (event.kind === 'pricing') {
+    stores.forEach((store) => { store.refresh() })
+    return
+  }
+  if (event.kind === 'sessions' && event.sessionId !== undefined) {
+    stores.get(event.sessionId)?.refresh()
+  }
 })
 
 export function detailStoreOf(sessionId: string): DetailStore {

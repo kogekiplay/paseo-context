@@ -25,7 +25,7 @@ beforeEach(() => {
   postRouteMock.mockReset();
   (globalThis as any).document = {
     visibilityState: "visible",
-    body: { hasAttribute: () => true },
+    body: { hasAttribute: () => false },
     addEventListener: () => {},
     removeEventListener: () => {},
   };
@@ -168,5 +168,34 @@ describe("overviewSource pending state during backfill refresh", () => {
     });
     expect(latestState!.pending).toBe(false);
     expect(latestState!.data?.days[0].tokens).toBe(120);
+  });
+
+  test("preview mode (data-pc-preview) suppresses both 400ms refreshing short-poll and 30s periodic poll", async () => {
+    (globalThis as any).document = {
+      visibilityState: "visible",
+      body: { hasAttribute: (name: string) => name === "data-pc-preview" },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+    let latestState: ReturnType<typeof useOverviewDays> | null = null;
+    function Probe({ scope }: { scope: OverviewScope }) {
+      latestState = useOverviewDays(scope, true);
+      return null;
+    }
+
+    postRouteMock.mockResolvedValue(daysPayload("rev-preview", 420, true));
+
+    await act(async () => {
+      renderer = create(createElement(Probe, { scope: { coverage: "all" } }));
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(postRouteMock).toHaveBeenCalledTimes(1);
+    expect(latestState!.data?.days[0].tokens).toBe(420);
+
+    // Neither the 400ms refreshing retry nor the 30s periodic poll fires in preview mode.
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+    expect(postRouteMock).toHaveBeenCalledTimes(1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(35_000); });
+    expect(postRouteMock).toHaveBeenCalledTimes(1);
   });
 });

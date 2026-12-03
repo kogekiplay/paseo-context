@@ -84,10 +84,13 @@ function readSteps(db: Sqlite.DatabaseSync) {
     if (type === CHECKPOINT) store(index, { type: "CHECKPOINT", at, usageAt, ...usageOf(fields.get(9)) });
     if (type === PLANNER) {
       const first = time(6), rawEnd = time(7);
-      const end = rawEnd !== undefined && (at === undefined || rawEnd >= at) ? rawEnd : undefined;
-      const timing: ProviderTiming = { start: at, end,
+      const invalidEnd = at !== undefined && rawEnd !== undefined && rawEnd < at;
+      const end = invalidEnd ? undefined : rawEnd;
+      // Keep at for timeline placement. An inverted interval cannot anchor elapsed timing.
+      const timing: ProviderTiming = { start: invalidEnd ? undefined : at, end,
         ttftMs: at !== undefined && first !== undefined && first >= at ? first - at : undefined,
-        modelMs: at !== undefined && end !== undefined && end >= at ? end - at : undefined };
+        ...(at !== undefined && first !== undefined && first < at ? { ttftInvalid: true } : {}),
+        modelMs: at !== undefined && end !== undefined ? end - at : undefined };
       store(index, { type: "PLANNER_RESPONSE", at, usageAt, ...usageOf(fields.get(9)), timing });
     }
   }
@@ -101,10 +104,18 @@ function readSteps(db: Sqlite.DatabaseSync) {
     const ttftMs = milliseconds(fields.get(11)), stream = milliseconds(fields.get(12));
     const { usage, responseId } = usageOf(fields.get(4));
     if (!planner && !Object.keys(usage).length && ttftMs === undefined) continue;
+    const timing = { ...planner?.timing };
+    if (ttftMs !== undefined) {
+      timing.ttftMs = ttftMs;
+      delete timing.ttftInvalid;
+      if (stream !== undefined) {
+        timing.modelMs = ttftMs + stream;
+        timing.start ??= planner?.at;
+      }
+    }
     store(index, { type: "PLANNER_RESPONSE", at: planner?.at, usageAt: planner?.usageAt,
       usage: mergeAntigravityUsage(planner?.usage, usage), responseId: responseId ?? planner?.responseId,
-      timing: { ...planner?.timing, ttftMs: ttftMs ?? planner?.timing?.ttftMs,
-        modelMs: ttftMs !== undefined && stream !== undefined ? ttftMs + stream : planner?.timing?.modelMs } });
+      timing });
   }
   return { steps, ordered };
 }

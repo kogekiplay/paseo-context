@@ -90,7 +90,7 @@ npm run build
 
 `src/client` 和 `src/shared` 保留上游布局，`web/` 提供原版界面的独立构建及宿主桥接；`client/` 为 Paseo 入口容器，`server/` 为日志和 SDK 适配，`shared/core/` 为 daemon 使用的上游分析算法。
 
-本仓库保留 GitHub fork 关系与完整历史。当前上游基线为 **v0.87.1（`fa98a621e7aabdebdb04fc935221a4ba5bf72883`）**。同步流程与 Paseo 宿主边界见 [docs/UPSTREAM.md](docs/UPSTREAM.md)。
+本仓库保留 GitHub fork 关系与完整历史。当前上游基线为 **v0.90.1（`5d8f87c6e0ad5cee8148a91c57f9a614bac6e8c7`）**。同步流程与 Paseo 宿主边界见 [docs/UPSTREAM.md](docs/UPSTREAM.md)。
 
 ## 许可与致谢
 

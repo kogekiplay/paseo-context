@@ -1,3 +1,5 @@
+import type { DefaultOverviewRange } from './types'
+
 export const DAY_KEY_RE = /^\d{4}-\d{2}-\d{2}$/
 
 export const MONTH_KEY_RE = /^\d{4}-\d{2}$/
@@ -49,6 +51,17 @@ export function endOfDayKey(key: string): number | null {
   if (date === null) return null
   date.setHours(23, 59, 59, 999)
   return date.getTime()
+}
+
+export function daysBackOf(range: DefaultOverviewRange): number {
+  return range === 'today' ? 0 : range === '7d' ? 6 : 29
+}
+
+export function startOfRecentRange(range: DefaultOverviewRange, now: number): number {
+  const start = new Date(now)
+  start.setHours(0, 0, 0, 0)
+  start.setDate(start.getDate() - daysBackOf(range))
+  return start.getTime()
 }
 
 export function shiftMonthKey(month: string, delta: number): string | null {

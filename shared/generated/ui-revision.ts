@@ -1,2 +1,2 @@
-export const uiRevision = "6e2bbb59414c8c770b7067b0aba74aef74004ef16b6f437eba94cf9ee3bd9556";
-export const pluginVersion = "0.2.18";
+export const uiRevision = "9556386a91377cc91895451ff3d781a34428dd8f298d8987390cd9ee1390d32d";
+export const pluginVersion = "0.2.19";

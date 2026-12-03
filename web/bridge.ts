@@ -118,6 +118,16 @@ const pumpNative = () => {
   pumpNative();
 };
 
+function cancelQueuedHistory(rpcId: number): void {
+  const start = nativeSending ? 1 : 0;
+  let write = start;
+  for (let i = start; i < nativeQueue.length; i++) {
+    const item = nativeQueue[i];
+    if (item.rpcId !== rpcId) nativeQueue[write++] = item;
+  }
+  nativeQueue.length = write;
+}
+
 function enqueueHistory(message: unknown, rpcId?: number): boolean {
   const encoded = encodeURIComponent(JSON.stringify(message));
   if (encoded.length > MAX_HISTORY_TOTAL) return false;
@@ -168,7 +178,7 @@ export function call(route: string, payload: unknown = {}, options: { signal?: A
   return new Promise((resolve, reject) => {
     const abort = () => finish(new Error("Request aborted"));
     const cleanup = () => options.signal?.removeEventListener("abort", abort);
-    const finish = (error: Error) => { const request = pending.get(id); if (request) clearTimeout(request.timer); pending.delete(id); cleanup(); reject(error); };
+    const finish = (error: Error) => { const request = pending.get(id); if (request) clearTimeout(request.timer); pending.delete(id); cleanup(); cancelQueuedHistory(id); reject(error); };
     const timer = setTimeout(() => finish(new Error("Paseo context request timed out")), 60000);
     pending.set(id, { resolve, reject, timer, cleanup });
     options.signal?.addEventListener("abort", abort, { once: true });

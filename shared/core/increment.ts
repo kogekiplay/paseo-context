@@ -1,5 +1,5 @@
 import type { Category, HeaderRecord, HeaderTool, SurfaceNode, SystemPromptNode } from './types'
-import type { Assembled } from './assemble'
+import { systemSummaryOf, type Assembled } from './assemble'
 import { CATS } from './categories'
 import type { PartsPart } from './categories'
 
@@ -75,17 +75,41 @@ export function incrementOf(view: Assembled, base: Assembled | null): Increment 
     baseAt += 1
     remove(gone.cat, gone.tokens)
   }
-  const baseSystem = base?.system ?? null
-  const system = view.system
-  if (system !== null) {
-    if (baseSystem === null) {
+  let system: SystemPromptNode | null = null
+  if (view.systems !== undefined && (base === null || base.systems !== undefined)) {
+    const baseSystems = base?.systems ?? []
+    const addedSystems: SystemPromptNode[] = []
+    let baseSystemAt = 0
+    for (const node of view.systems) {
+      while (baseSystemAt < baseSystems.length && baseSystems[baseSystemAt].seq < node.seq) {
+        remove('system', baseSystems[baseSystemAt].tokens)
+        baseSystemAt += 1
+      }
+      if (baseSystemAt < baseSystems.length && baseSystems[baseSystemAt].seq === node.seq) {
+        change('system', node.tokens - baseSystems[baseSystemAt].tokens)
+        baseSystemAt += 1
+        continue
+      }
+      addedSystems.push(node)
+      counts.system += 1
+      add('system', node.tokens)
+    }
+    while (baseSystemAt < baseSystems.length) {
+      remove('system', baseSystems[baseSystemAt].tokens)
+      baseSystemAt += 1
+    }
+    system = systemSummaryOf(addedSystems)
+  } else {
+    const before = base?.system ?? null
+    if (view.system !== null && before === null) {
+      system = view.system
       counts.system = 1
       add('system', system.tokens)
-    } else {
-      change('system', system.tokens - baseSystem.tokens)
+    } else if (view.system !== null && before !== null) {
+      change('system', view.system.tokens - before.tokens)
+    } else if (before !== null) {
+      remove('system', before.tokens)
     }
-  } else if (baseSystem !== null) {
-    remove('system', baseSystem.tokens)
   }
   const baseTools = new Map<string, number>()
   for (const tool of base?.header?.tools ?? []) baseTools.set(tool.name, tool.tokens)
@@ -108,12 +132,11 @@ export function incrementOf(view: Assembled, base: Assembled | null): Increment 
   const parts = CATS.map(c => ({ key: c.key, color: c.color, value: tokens[c.key] }))
   let total = 0
   for (const c of CATS) total += tokens[c.key]
-  const addedSystem = system !== null && baseSystem === null
   return {
     nodes,
     byCat,
     seqs,
-    system: addedSystem ? system : null,
+    system,
     tools,
     toolNames,
     header,
@@ -123,7 +146,7 @@ export function incrementOf(view: Assembled, base: Assembled | null): Increment 
     tokenUp,
     tokenDown,
     parts,
-    items: nodes.length + tools.length + (addedSystem ? 1 : 0),
+    items: nodes.length + tools.length + counts.system,
     total,
   }
 }

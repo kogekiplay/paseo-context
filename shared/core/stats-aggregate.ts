@@ -164,10 +164,12 @@ export function aggregateTurn(turn: number, steps: readonly StatsStepMetrics[]):
     }
     toolPending += step.toolPending
   }
-  const first = steps[0]
-  const last = steps[steps.length - 1]
+  const realSteps = steps.filter(step => step.usageOnly !== true)
+  const first = realSteps[0]
+  const last = realSteps[realSteps.length - 1]
+  const running = realSteps.some(step => step.running)
   const wall = first !== undefined && last !== undefined
-    && !last.running && isNumber(first.startTime) && isNumber(last.endTime)
+    && !running && !last.turnEndUnknown && isNumber(first.startTime) && isNumber(last.endTime)
     ? Math.max(0, last.endTime - first.startTime)
     : null
   let answer: string | null = null
@@ -212,7 +214,7 @@ export function aggregateTurn(turn: number, steps: readonly StatsStepMetrics[]):
     toolErrors,
     toolOutput,
     lastStepWall,
-    running: last !== undefined && last.running,
+    running,
     interrupted: steps.some(step => step.interrupted),
     aborted: steps.some(step => step.aborted),
     wall,

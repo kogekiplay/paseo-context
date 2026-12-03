@@ -3,6 +3,7 @@ import { emptyUsage, type ProviderTiming, type Usage } from "../shared/contracts
 import type { UsageSource, UsageSources } from "../shared/core/types";
 import { cumulativeDelta, requestUsage, sourcesOfUsage, usageBuckets, usageKeys, type NativeUsageProvider } from "./usage-fields";
 import { antigravityStepIndex, mergeAntigravityUsage, type AntigravityStep } from "./antigravity-log";
+import { CodexTurnRouter, type CodexTurnEvent } from "./codex-turns";
 import { count, record, stringBytes, stringIndexBytes, text, timestamp, type RecordValue } from "./value";
 
 export interface UsageObservation {
@@ -10,23 +11,35 @@ export interface UsageObservation {
   usage: Usage;
   sources: UsageSources;
 }
-type ResponseUsage = UsageObservation & { buckets: Partial<Usage> };
-const rowTime = (row: RecordValue) => timestamp(row.timestamp ?? row.createdAt) || NaN;
+type ResponseUsage = UsageObservation & { buckets: Partial<Usage>; turnKey: string };
+type AntigravityTiming = { provider: ProviderTiming; rawTtftMs: number | null | undefined };
+const rowTime = (row: RecordValue) => timestamp(row.timestamp ?? row.createdAt ?? row.created_at) || NaN;
+const MAX_LEGACY_SNAPSHOTS = 512;
+const tupleOf = (buckets: Partial<Usage>) => usageKeys.map((key) => buckets[key] ?? null);
+
+function invalidTtft(first: number, modelMs?: number) {
+  return !Number.isFinite(first) || first < 0 || (modelMs !== undefined && first >= modelMs);
+}
 
 /** Folds complete JSONL lines; content and tool arguments are never retained. */
 export class SessionFold {
   readonly stats: Stats;
   readonly usage = emptyUsage();
   readonly usageSources: UsageSources = {};
-  lastTiming: { start: number; end: number; modelMs: number; ttftMs?: number } | null = null;
+  readonly codexTurns = new CodexTurnRouter();
+  lastCodexEvent: CodexTurnEvent | null = null;
+  lastCodexDuplicate = false;
+  lastTiming: { start: number; end: number; modelMs: number; ttftMs?: number; ttftInvalid?: boolean } | null = null;
   lastProviderTiming: ProviderTiming | null = null;
   lastUsage: UsageObservation | null = null;
   private turn = "initial";
-  private turns = new Set<string>();
+  private turns = new Map<string, number>();
   private responses = new Map<string, ResponseUsage>();
   private modern = false;
   private lastCumulative: Partial<Usage> | null = null;
+  private lastCumulativeAt = 0;
   private lastLegacySignature = "";
+  private seenLegacySnapshots = new Set<string>();
   private requestGeneration = 0;
   private boundary = NaN;
   private requestStart: number | null = null;
@@ -41,26 +54,49 @@ export class SessionFold {
   private claudeStarts = new Map<string, { start: number; first: number | null }>();
   private claudeTtft = new Set<string>();
   private antigravityResponses = new Map<string, string>();
-  private antigravityTiming = new Map<string, ProviderTiming>();
+  private antigravityTiming = new Map<string, AntigravityTiming>();
 
   get residentBytes() {
-    let bytes = 768 + stringBytes(this.turn) + stringBytes(this.lastLegacySignature)
-      + stringIndexBytes(this.turns) + stringIndexBytes(this.claudeTtft);
+    let bytes = 768 + stringBytes(this.turn) + stringBytes(this.lastLegacySignature) + stringIndexBytes(this.seenLegacySnapshots)
+      + stringIndexBytes(this.turns.keys()) + this.turns.size * 8 + this.codexTurns.residentBytes + stringIndexBytes(this.claudeTtft);
     for (const map of [this.responses, this.pendingTools, this.timings, this.chain, this.claudeStarts,
       this.antigravityResponses, this.antigravityTiming]) bytes += stringIndexBytes(map.keys());
     for (const { parent } of this.chain.values()) bytes += 80 + stringBytes(parent);
     for (const id of this.antigravityResponses.values()) bytes += stringBytes(id);
     return bytes + this.responses.size * 320 + this.timings.size * 56
-      + this.claudeStarts.size * 56 + this.antigravityTiming.size * 96;
+      + this.claudeStarts.size * 56 + this.antigravityTiming.size * 144;
   }
 
   constructor(readonly provider: NativeUsageProvider) {
     this.stats = emptyStats(provider);
   }
 
-  private addTurn() {
-    this.turns.add(this.turn);
-    this.stats.turns = this.turns.size;
+  private startCodexTurn(kind: "task_started" | "turn_context", payload: RecordValue, at: number) {
+    const priorStart = this.requestStart ?? this.boundary;
+    const keepInitialTiming = this.codexTurns.currentTurn === 0 && Number.isFinite(priorStart) && priorStart > 0;
+    const event = this.codexTurns.onStart(kind, text(payload.turn_id), text(payload.model), at);
+    if (!event.stale && kind === "task_started") this.requestGeneration++;
+    // A log may start with valid in-progress output before its first turn_context.
+    this.applyCodexStart(event, at, (event.opened && !keepInitialTiming) || kind === "task_started");
+  }
+  private applyCodexStart(event: Extract<CodexTurnEvent, { kind: "start" }>, at: number, resetTiming = event.opened) {
+    this.lastCodexEvent = event;
+    if (event.stale) return;
+    if (event.opened) this.turn = `turn:${event.turn}`;
+    if (resetTiming) {
+      this.resetCodexTiming();
+      this.boundary = NaN;
+      this.lastUsageAt = NaN;
+    }
+    if (Number.isFinite(at)) this.boundary = at;
+  }
+  private resetCodexTiming() {
+    this.pendingTools.clear();
+    this.requestStart = null;
+    this.firstOutput = null;
+    this.firstKind = null;
+    this.lastModelOutput = NaN;
+    this.toolsAfterOutput = false;
   }
   private timed(id: string, output: number, end: number) {
     const usageAt = end;
@@ -71,12 +107,15 @@ export class SessionFold {
     const ms = end - start;
     if (Number.isFinite(ms) && ms >= 100 && ms <= 3_600_000 && output > 0) {
       this.updateTiming(id, ms, output);
-      const first = this.firstOutput === null ? NaN : this.firstOutput - start;
       this.lastTiming = { start, end, modelMs: ms };
-      if (this.firstKind === "text" && first > 0 && first <= ms) {
-        this.stats.ttftMs += first;
-        this.stats.ttftSteps++;
-        this.lastTiming.ttftMs = first;
+      if (this.firstKind === "text" && this.firstOutput !== null) {
+        const first = this.firstOutput - start;
+        if (invalidTtft(first, ms)) this.lastTiming.ttftInvalid = true;
+        else {
+          this.stats.ttftMs += first;
+          this.stats.ttftSteps++;
+          this.lastTiming.ttftMs = first;
+        }
       }
     }
     // When a flush follows a tool result, that result remains the next
@@ -98,12 +137,13 @@ export class SessionFold {
     this.timings.set(id, { tokens: output, ms });
   }
 
-  private recordUsage(id: string, patch: Partial<Usage>, source: UsageSource) {
+  private recordUsage(id: string, patch: Partial<Usage>, source: UsageSource, turnOverride?: string) {
     const previous = this.responses.get(id);
     const buckets = { ...previous?.buckets, ...patch };
     const sources = { ...previous?.sources, ...sourcesOfUsage(patch, source) };
     const usage = requestUsage(buckets, this.provider);
-    this.responses.set(id, { id, buckets, usage, sources });
+    const turnKey = turnOverride ?? previous?.turnKey ?? this.turn;
+    this.responses.set(id, { id, buckets, usage, sources, turnKey });
     this.lastUsage = { id, usage, sources };
     for (const key of usageKeys) {
       this.usage[key] += usage[key] - (previous?.usage[key] ?? 0);
@@ -115,11 +155,21 @@ export class SessionFold {
     this.stats.cacheWriteTokens = this.usage.cacheWrite;
     this.stats.outputTokens = this.usage.output;
     this.stats.steps = this.responses.size;
-    if (!previous) this.addTurn();
+    if (previous?.turnKey !== turnKey) {
+      if (previous) {
+        const remaining = (this.turns.get(previous.turnKey) ?? 0) - 1;
+        if (remaining > 0) this.turns.set(previous.turnKey, remaining);
+        else this.turns.delete(previous.turnKey);
+      }
+      this.turns.set(turnKey, (this.turns.get(turnKey) ?? 0) + 1);
+      this.stats.turns = this.turns.size;
+    }
     return usage;
   }
 
   apply(value: unknown, line: number, native?: AntigravityStep) {
+    this.lastCodexEvent = null;
+    this.lastCodexDuplicate = false;
     this.lastTiming = null;
     this.lastProviderTiming = null;
     this.lastUsage = null;
@@ -127,6 +177,64 @@ export class SessionFold {
     if (this.provider === "codex") this.codex(row, line);
     else if (this.provider === "claude") this.claudeRow(row, line);
     else this.antigravityRow(row, line, native);
+  }
+
+  private codexUsage(event: Extract<CodexTurnEvent, { kind: "usage" }>, id: string, rawTurn: string, buckets: Partial<Usage>, source: UsageSource, at: number) {
+    this.lastCodexEvent = event;
+    const key = event.turn > 0 ? `turn:${event.turn}` : event.isCorrection ? undefined : `unattributed:${rawTurn || id}`;
+    const usage = this.recordUsage(id, buckets, source, key);
+    if (event.isCorrection) {
+      const timing = this.timings.get(id);
+      if (timing && timing.tokens !== usage.output) this.updateTiming(id, timing.ms, usage.output);
+      else if (!timing && !event.stale && event.reassignedFrom !== undefined) this.timed(id, usage.output, at);
+    } else if (!event.stale) {
+      this.timed(id, usage.output, at);
+    }
+  }
+
+  private legacyCodexUsage(p: RecordValue, at: number, line: number) {
+    const info = record(p.info);
+    if (!info.total_token_usage && !info.last_token_usage) return;
+    const exact = usageBuckets(info.last_token_usage, "codex");
+    const cumulative = usageBuckets(info.total_token_usage, "codex");
+    const snapshot = [tupleOf(cumulative), tupleOf(exact)];
+    const hasTimestamp = Number.isFinite(at) && at > 0;
+    const recordKey = hasTimestamp ? JSON.stringify([at, ...snapshot]) : "";
+    if (recordKey && this.seenLegacySnapshots.has(recordKey)) {
+      this.lastCodexDuplicate = true;
+      return;
+    }
+    if (this.codexTurns.historicalTurnAt(at) === undefined) {
+      const targetTurn = this.codexTurns.activeOpen ? this.codexTurns.currentTurn : this.codexTurns.nextTurnNumber;
+      const signature = JSON.stringify([targetTurn, this.requestGeneration, ...snapshot]);
+      if (signature === this.lastLegacySignature) {
+        this.lastCodexDuplicate = true;
+        return;
+      }
+      this.lastLegacySignature = signature;
+    }
+    const hasExact = Object.keys(exact).length > 0;
+    // An older total can already be covered by a newer snapshot. Exact usage
+    // still belongs to its own response, even when its total is out of order.
+    const lowerCumulative = (["input", "output"] as const).some((key) => {
+      const value = cumulative[key], baseline = this.lastCumulative?.[key];
+      return value !== undefined && baseline !== undefined && value < baseline;
+    });
+    const olderTotal = hasTimestamp ? this.lastCumulativeAt > 0 && at < this.lastCumulativeAt : lowerCumulative;
+    const buckets = hasExact ? exact : olderTotal ? {} : cumulativeDelta(cumulative, this.lastCumulative);
+    if (!olderTotal && Object.keys(cumulative).length > 0) {
+      this.lastCumulative = cumulative;
+      if (hasTimestamp) this.lastCumulativeAt = at;
+    }
+    if (Object.keys(buckets).length === 0) return;
+    if (!hasExact && this.requestStart === null && !Object.values(buckets).some((value) => value > 0)) return;
+    if (recordKey) {
+      this.seenLegacySnapshots.add(recordKey);
+      if (this.seenLegacySnapshots.size > MAX_LEGACY_SNAPSHOTS) this.seenLegacySnapshots.delete(this.seenLegacySnapshots.values().next().value!);
+    }
+    const id = `legacy:${line}`;
+    const event = this.codexTurns.onLegacyUsage(id, at, text(p.model));
+    this.codexUsage(event, id, "", buckets, hasExact ? "reported" : "cumulative", at);
   }
 
   private antigravityRow(row: RecordValue, line: number, native?: AntigravityStep) {
@@ -146,43 +254,39 @@ export class SessionFold {
     const usage = this.recordUsage(id, buckets, "reported");
     const prior = this.antigravityTiming.get(id), timing = facts?.timing;
     if (!timing && !prior) return;
-    const modelMs = timing?.modelMs ?? prior?.modelMs;
-    const start = timing?.start ?? prior?.start ?? (timestamp(row.created_at) || undefined);
-    const end = timing?.end ?? (start !== undefined && timing?.modelMs !== undefined ? start + timing.modelMs : prior?.end);
-    const first = timing?.ttftMs ?? prior?.ttftMs;
-    const ttftMs = first !== undefined && (modelMs === undefined || first <= modelMs) ? first : undefined;
+    const modelMs = timing?.modelMs ?? prior?.provider.modelMs;
+    const start = timing?.start ?? prior?.provider.start;
+    const end = timing?.end ?? (start !== undefined && timing?.modelMs !== undefined ? start + timing.modelMs : prior?.provider.end);
+    // Retain the original observation so usage-only updates keep its validity.
+    const first = timing?.ttftInvalid === true ? null : timing?.ttftMs ?? prior?.rawTtftMs;
+    const ttftInvalid = first === null || (first !== undefined && invalidTtft(first, modelMs));
+    const ttftMs = ttftInvalid ? undefined : first ?? undefined;
     if (modelMs !== undefined) this.updateTiming(id, modelMs, usage.output);
-    this.stats.ttftMs += (ttftMs ?? 0) - (prior?.ttftMs ?? 0);
-    this.stats.ttftSteps += Number(ttftMs !== undefined) - Number(prior?.ttftMs !== undefined);
-    this.lastProviderTiming = { start, end, modelMs, ttftMs };
-    this.antigravityTiming.set(id, this.lastProviderTiming);
+    const previousTtft = prior?.provider.ttftMs;
+    this.stats.ttftMs += (ttftMs ?? 0) - (previousTtft ?? 0);
+    this.stats.ttftSteps += Number(ttftMs !== undefined) - Number(previousTtft !== undefined);
+    this.lastProviderTiming = { start, end, modelMs, ttftMs, ...(ttftInvalid ? { ttftInvalid: true } : {}) };
+    this.antigravityTiming.set(id, { provider: this.lastProviderTiming, rawTtftMs: first });
   }
   private codex(row: RecordValue, line: number) {
     const p = record(row.payload),
       at = rowTime(row);
+    const hasOpenOrInitialTurn = this.codexTurns.activeOpen || this.codexTurns.currentTurn === 0;
     if (row.type === "event_msg") {
       if (p.type === "task_started") {
-        this.requestGeneration++;
-        this.turn = typeof p.turn_id === "string" ? p.turn_id : String(row.timestamp);
-        this.boundary = at;
-        this.pendingTools.clear();
-        this.requestStart = null;
-        this.firstOutput = null;
-        this.firstKind = null;
-        this.lastModelOutput = NaN;
-        this.toolsAfterOutput = false;
-        this.lastUsageAt = NaN;
+        this.startCodexTurn("task_started", p, at);
       }
+      if (p.type === "thread_settings_applied") this.codexTurns.observeAppliedModel(text(p.model));
       if (p.type === "task_complete" || p.type === "task_completed" || p.type === "turn_aborted") {
-        this.boundary = NaN;
-        this.pendingTools.clear();
-        this.requestStart = null;
-        this.firstOutput = null;
-        this.firstKind = null;
-        this.lastModelOutput = NaN;
-        this.toolsAfterOutput = false;
+        const event = this.lastCodexEvent = this.codexTurns.onClose(text(p.turn_id), at);
+        if (!event.stale) {
+          this.boundary = NaN;
+          this.resetCodexTiming();
+          this.lastUsageAt = NaN;
+        }
       }
-      if (p.type === "item_completed") {
+      if (p.type === "item_completed" && hasOpenOrInitialTurn && this.codexTurns.historicalTurnAt(at) === undefined) {
+        this.codexTurns.markActivity();
         const item = record(p.item);
         if (
           (item.type === "Reasoning" || item.type === "AgentMessage") &&
@@ -195,47 +299,31 @@ export class SessionFold {
           this.firstOutput = Math.min(this.firstOutput ?? p.started_at_ms, p.started_at_ms);
         }
       }
-      if (p.type !== "token_count" || this.modern) return;
-      const info = record(p.info);
-      if (!info.total_token_usage && !info.last_token_usage) return;
-      const signature = JSON.stringify([this.turn, this.requestGeneration, info.total_token_usage, info.last_token_usage]);
-      if (signature === this.lastLegacySignature) return;
-      this.lastLegacySignature = signature;
-      const exact = usageBuckets(info.last_token_usage, "codex");
-      const cumulative = usageBuckets(info.total_token_usage, "codex");
-      const hasExact = Object.keys(exact).length > 0;
-      // Cumulative lanes may advance independently of an exact response. Only
-      // use their deltas when the record has no exact response buckets.
-      const buckets = hasExact ? exact : cumulativeDelta(cumulative, this.lastCumulative);
-      if (info.total_token_usage && Object.keys(cumulative).length > 0) this.lastCumulative = cumulative;
-      if (Object.keys(buckets).length === 0) return;
-      if (!hasExact && this.requestStart === null && !Object.values(buckets).some((value) => value > 0)) return;
-      const id = `legacy:${line}`;
-      const usage = this.recordUsage(id, buckets, hasExact ? "reported" : "cumulative");
-      this.timed(id, usage.output, at);
+      if (p.type === "token_count" && !this.modern) this.legacyCodexUsage(p, at, line);
     }
-    if (row.type === "turn_context") {
-      if (typeof p.turn_id === "string") this.turn = p.turn_id;
-      if (Number.isFinite(at)) this.boundary = at;
-    }
+    if (row.type === "turn_context") this.startCodexTurn("turn_context", p, at);
     if (row.type === "token_usage_record") {
       const id = text(p.response_id) || String(row.ordinal ?? row.timestamp ?? line);
-      const existing = this.responses.has(id);
+      const rawTurn = text(p.turn_id);
       this.modern = true;
-      if (!existing && typeof p.turn_id === "string") this.turn = p.turn_id;
-      const usage = this.recordUsage(id, usageBuckets(p.usage, "codex"), "reported");
-      if (!existing) this.timed(id, usage.output, at);
-      else {
-        const timing = this.timings.get(id);
-        if (timing && timing.tokens !== usage.output) this.updateTiming(id, timing.ms, usage.output);
-      }
+      const event = this.codexTurns.onUsage(id, rawTurn, text(p.model), at);
+      this.codexUsage(event, id, rawTurn, usageBuckets(p.usage, "codex"), "reported", at);
     }
     if (row.type === "response_item") {
+      if (p.type === "message" && p.role === "user") {
+        const start = this.codexTurns.onUser(at);
+        if (start) {
+          if (start.opened) this.requestGeneration++;
+          this.applyCodexStart(start, at);
+          if (start.stale) return;
+        }
+      } else if (!hasOpenOrInitialTurn || this.codexTurns.historicalTurnAt(at) !== undefined) return;
       const output =
         p.type === "reasoning" ||
         (p.type === "message" && p.role === "assistant") ||
         p.type === "function_call" ||
         p.type === "custom_tool_call";
+      if (output) this.codexTurns.markActivity();
       if (
         output &&
         !(this.requestStart === null && at - this.lastUsageAt >= 0 && at - this.lastUsageAt <= 100)
@@ -329,19 +417,17 @@ export class SessionFold {
       this.updateTiming(id, ms, usage.output);
       this.lastTiming = { start: timing.start, end: at, modelMs: ms };
     }
-    const first = timing.first === null ? NaN : timing.first - timing.start;
-    if (
-      typeof msg.stop_reason === "string" &&
-      !this.claudeTtft.has(id) &&
-      ms >= 100 &&
-      ms <= 3_600_000 &&
-      first > 0 &&
-      first <= ms
-    ) {
+    if (this.lastTiming === null || timing.first === null) return;
+    const first = timing.first - timing.start;
+    if (invalidTtft(first, ms)) {
+      this.lastTiming.ttftInvalid = true;
+      return;
+    }
+    this.lastTiming.ttftMs = first;
+    if (typeof msg.stop_reason === "string" && !this.claudeTtft.has(id)) {
       this.claudeTtft.add(id);
       this.stats.ttftMs += first;
       this.stats.ttftSteps++;
     }
-    if (this.lastTiming && first > 0 && first <= ms) this.lastTiming.ttftMs = first;
   }
 }

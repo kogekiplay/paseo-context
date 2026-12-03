@@ -20,6 +20,7 @@ import { commandsOf, programsOf, tallyOfCommands, viewsOf, surfaceSeqOf as comma
 import type { Command } from '../commands'
 import type { ContextSettings } from '../settings'
 import { overviewThresholdOf } from '../settings'
+import { TIMELINE_METRICS, METRIC_TEXT, type TimelineMetric } from '../timelineMetric'
 import type { ViewKit } from '../viewkit'
 import { IconFlatList } from '../primitives'
 import { TimelineIcon } from './timelineIcon'
@@ -55,10 +56,11 @@ import { stepStampOf } from './browserHelpers'
 import { assembleCached, cachedByData } from './derivedCache'
 import { useLazyMount } from './useLazyMount'
 import { useConversationSurface } from './useConversationSurface'
+import { useContextViewRelay } from './useContextViewRelay'
 import { dnaDeltaMaximaOf, timelineBandsOf } from '../dna'
 import type { TimelineBand } from '../dna'
 
-import { activateViewTab, openContextSidebar, subscribeContextFocus, takeContextFocus, useFleetMemberFocus } from '../viewFocus'
+import { openFleetView, subscribeContextFocus, takeContextFocusRequest, useFleetMemberFocus, type ContextFocusRequest } from '../viewFocus'
 import { revealInScrollParent } from '../revealScroll'
 import { makeErrorBoundary } from './errorBoundary'
 import { trimRetentionMap } from '../retention'
@@ -163,10 +165,10 @@ export function makeContextView(
       setTimelineMode(mode)
       if (mode === 'delta' && !overview) setAdaptive(true)
     }
-    const [durationCurve, setDurationCurve] = useState(() => settings.defaultDurationCurve() === 'show')
+    const [metric, setMetric] = useState<TimelineMetric>('duration')
     const [focusTurn, setFocusTurn] = useState<number | null>(null)
     const [focusSeq, setFocusSeq] = useState<number | null>(null)
-    const [jumpSeq, setJumpSeq] = useState<number | null>(null)
+    const [jump, setJump] = useState<ContextFocusRequest | null>(null)
     const [hoverCat, setHoverCat] = useState<string | null>(null)
     const [focusCat, setFocusCat] = useState<string | null>(null)
     const [sidebarVisible, setSidebarVisible] = useState(true)
@@ -344,8 +346,8 @@ export function makeContextView(
     }, [])
     const hasFamilyView = settings.fleetTab() === 'show' || settings.defaultPlacement() !== 'tab'
     const onTeamClick = useCallback((): void => {
-      if (!activateViewTab(t('tab.fleet'))) openContextSidebar(ctx)
-    }, [t])
+      openFleetView(ctx, t('tab.fleet'))
+    }, [ctx, t])
     const onToolPick = useCallback((tool: string): void => {
       const inSkill = data.nodes.some(n => n.tool === tool && n.cat === 'skill')
       setCatFocus(inSkill ? { cat: 'skill' } : { cat: 'tool', query: tool })
@@ -447,26 +449,52 @@ export function makeContextView(
     useEffect(() => {
       if (typeof sessionId !== 'string' || sessionId === '') return
       const take = (): void => {
-        const seq = takeContextFocus(sessionId)
-        if (seq !== null) setJumpSeq(seq)
+        const request = takeContextFocusRequest(sessionId)
+        if (request !== null) setJump(request)
       }
       take()
       return subscribeContextFocus(take)
     }, [sessionId])
 
+    useContextViewRelay(sessionId, (target) => {
+      if (target === 'commands') {
+        setCommandReveal(n => n + 1)
+        return
+      }
+      if (target === 'tools' || target === 'skills') {
+        setCatFocus({ cat: target === 'tools' ? 'tool' : 'skill' })
+        revealCard(rootRef.current, '.lc-col-browser')
+        return
+      }
+      revealCard(rootRef.current, target === 'current' ? '[data-lc-current]' : '[data-lc-timeline]')
+    })
+
     const detailReady = source.detailState === 'ready' || source.detailState === 'legacy'
     useEffect(() => {
-      if (jumpSeq === null || !detailReady) return
-      setJumpSeq(null)
-      const target = jumpTargetOf(aggregateByTurn(requests), jumpSeq)
+      if (jump === null || !detailReady) return
+      setJump(null)
+      const target = jump.mode === 'step'
+        ? jumpTargetOf(requests, jump.seq)
+        : jumpTargetOf(aggregateByTurn(requests), jump.seq)
       if (target === null) return
-      setGranularity('turn')
+      if (jump.overview !== undefined) setOverview(jump.overview)
+      if (jump.timelineMode !== undefined) {
+        setTimelineMode(jump.timelineMode)
+        setAdaptive(jump.timelineMode === 'delta')
+        setDna(false)
+      }
+      setGranularity(jump.mode)
       setSelectedSeq(target.seq)
-      setFocusTurn(target.turn ?? 0)
-      /* v8 ignore next 2 */
-      const anchor = rootRef.current?.querySelector('[data-lc-current]') ?? null
-      if (anchor !== null) revealInScrollParent(anchor)
-    }, [jumpSeq, data, requests, detailReady])
+      if (jump.mode === 'step') {
+        setFocusTurn(null)
+        setFocusSeq(target.seq)
+        revealCard(rootRef.current, '[data-lc-timeline]')
+      } else {
+        setFocusSeq(null)
+        setFocusTurn(target.turn ?? 0)
+        revealCard(rootRef.current, '[data-lc-current]')
+      }
+    }, [jump, data, requests, detailReady])
 
     const briefList = useMemo(() => cachedByData(data, 'briefList', () => briefNodes(data)), [data])
     const convNodes = conversationNodesOf(props)
@@ -672,7 +700,7 @@ export function makeContextView(
       mode: timelineMode,
       hoverCat: timelineHoverCat,
       focusCat,
-      durationCurve,
+      metric,
       hoverLock,
       onSelect: selectStep,
       onHover: handleHover,
@@ -710,13 +738,6 @@ export function makeContextView(
             >{t('timeline.adaptive')}</button>
             <button
               type="button"
-              className={'lc-gran-btn' + (durationCurve ? ' lc-gran-on' : '')}
-              aria-pressed={durationCurve}
-              title={t('timeline.durationTip')}
-              onClick={() => { setDurationCurve(on => !on) }}
-            >{t('timeline.duration')}</button>
-            <button
-              type="button"
               className={'lc-gran-btn' + (overview ? ' lc-gran-on' : '')}
               aria-pressed={overview}
               title={t('timeline.overviewTip')}
@@ -726,6 +747,18 @@ export function makeContextView(
                 if (on) { setDna(false); setAdaptive(false) }
               }}
             >{t('timeline.overview')}</button>
+          </span>
+          <span className="lc-gran lc-timeline-metric" role="group">
+            {TIMELINE_METRICS.map(id => (
+              <button
+                key={id}
+                type="button"
+                className={'lc-gran-btn' + (metric === id ? ' lc-gran-on' : '')}
+                aria-pressed={metric === id}
+                title={t(METRIC_TEXT[id].tip)}
+                onClick={() => { setMetric(id) }}
+              >{t(METRIC_TEXT[id].label)}</button>
+            ))}
           </span>
           <div className="lc-timeline-ctl">
             <div className="lc-gran">

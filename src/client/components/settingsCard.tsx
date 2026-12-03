@@ -163,8 +163,6 @@ function PreferenceRows(props: { t: Translate; state: SettingsState; set?: Setti
           ]}
           onPick={(id) => { set?.('defaultTimelineMode', id) }}
         />
-        <ShowHideRow t={t} label={t('settings.durationCurve')} value={state.durationCurve} disabled={disabled}
-          onPick={(id) => { set?.('defaultDurationCurve', id) }} />
         <PrefRow
           label={t('settings.overviewAuto')}
           value={state.overviewAutoSteps}

@@ -62,13 +62,15 @@ export function statisticsOf(data: Loaded): StatsSnapshot {
       sourceId: span.id, contentRevision: revision, detailsState: "unloaded",
       timingSource: request?.estimatedModelMs === undefined ? undefined : "session-estimate",
       ...(hasUsage && request?.usageSources ? { usageSources: request.usageSources } : {}),
+      ...(request?.usageOnly ? { usageOnly: true } : {}),
+      ...(span.closeEndUnknown ? { turnEndUnknown: true } : {}),
       turn: span.turn, step: previous.length + 1, startTime, endTime,
       context, output, cacheRead: read, cacheWrite: field("cacheWrite"),
       cacheHit: context !== null && context > 0 && read !== null ? Math.min(1, read / context) : null,
       // Keep absent timing unknown. A request's entire elapsed interval also
       // includes tools/idle and must not be substituted for model latency.
       ttft, decode, tps: decode !== null && decode > 0 && output !== null ? output / (decode / 1000) : null, model,
-      tool: measuredTools.length ? measuredTools.reduce((n, call) => n + call.ms!, 0) : calls.length ? null : 0,
+      tool: request?.usageOnly ? null : measuredTools.length ? measuredTools.reduce((n, call) => n + call.ms!, 0) : calls.length ? null : 0,
       toolWall: toolSpanUnion(calls), toolPending: calls.filter((call) => !results.has(call.callId)).length,
       tools: [...counts].map(([name, count]) => ({ name, count })), calls: calls.slice(0, 12), toolOutput: null,
       retries: 0, toolErrors: calls.filter((call) => call.error).length,
@@ -80,11 +82,13 @@ export function statisticsOf(data: Loaded): StatsSnapshot {
     };
     previous.push(step); steps.set(span.turn, previous);
   }
-  const firsts = [...firstByTurn.values()];
-  const turns = [...steps].map(([turn, rows], index) => {
+  const positioned = [...firstByTurn.values()].filter(({ span }) => span.start > 0);
+  const nextStarts = new Map(positioned.map(({ span }, index) => [span.turn, positioned[index + 1]?.span.start]));
+  const turns = [...steps].map(([turn, rows]) => {
     const first = firstByTurn.get(turn)!;
-    const next = firsts[index + 1];
-    const events = fold.events.filter((event) => event.time >= first.span.start && (!next || event.time < next.span.start));
+    const next = nextStarts.get(turn);
+    const events = first.span.start > 0
+      ? fold.events.filter((event) => event.time >= first.span.start && (next === undefined || event.time < next)) : [];
     const compactions: StatsCompactionMetrics[] = events.filter((event) => event.kind === "compaction").map((event) => ({
       compactionId: String(event.id), turn, startTime: event.time, endTime: null, wall: null, running: false,
       context: null, output: null, cacheHit: null, cacheRead: null, cacheWrite: null,

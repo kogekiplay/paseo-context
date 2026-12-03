@@ -14,7 +14,7 @@ const agent: Agent = { id: "agent-a", workspaceId: null, parentId: null, title: 
 const row = (type: string, payload: unknown, time: number) => ({ type, payload, timestamp: new Date(time).toISOString() });
 const user = (value: string, time = 1000) => row("response_item", { type: "message", role: "user", content: [{ type: "input_text", text: value }] }, time);
 const answer = (time: number) => row("response_item", { type: "message", role: "assistant", content: [{ type: "output_text", text: "Answer" }] }, time);
-const usage = (id: string, time: number) => row("token_usage_record", { response_id: id, turn_id: "one", usage: { input_tokens: 100, output_tokens: 20 } }, time);
+const usage = (id: string, time: number, turn = "one") => row("token_usage_record", { response_id: id, turn_id: turn, usage: { input_tokens: 100, output_tokens: 20 } }, time);
 const adapt = (fold: ContextFold) => upstreamOf({ fold, requests: fold.requests, summary: fold.summary(agent), agent, revision: fold.revision });
 
 describe("Original UI data contracts", () => {
@@ -50,7 +50,7 @@ describe("Original UI data contracts", () => {
     const selected = adapt(fold).head.requests[0].seq;
     fold.apply(answer(4000)); fold.apply(usage("b", 5000));
     fold.apply(row("turn_context", { turn_id: "two" }, 6000));
-    fold.apply(user("Second", 6000)); fold.apply(answer(7000)); fold.apply(usage("c", 8000));
+    fold.apply(user("Second", 6000)); fold.apply(answer(7000)); fold.apply(usage("c", 8000, "two"));
     const data = adapt(fold);
     expect(data.head.requests[0].seq).toBe(selected);
     expect(data.head.requests.map((r) => r.step)).toEqual([1, 2, 1]);

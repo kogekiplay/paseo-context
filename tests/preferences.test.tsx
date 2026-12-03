@@ -98,11 +98,16 @@ describe("PreferencesScreen", () => {
       renderer = create(createElement(PreferencesScreen, { ...surfaceProps, settings } as any));
     });
 
-    // Switch from Entries tab to View Defaults tab.
+    // Entries tab keeps only insightsEntry and fleetTab switches (no DSH-only sessionPanelCard).
+    expect(renderer!.root.findAllByType("SettingsSwitch" as any)).toHaveLength(2);
+
+    // Switch from Entries tab to View Defaults tab (no defaultDurationCurve switch).
     const tabs = renderer!.root.findAllByProps({ accessibilityRole: "tab" });
     expect(tabs.map((tab) => tab.findByType("Text" as any).children.join(""))).toContain("视图默认值");
     await act(async () => tabs[1].props.onPress());
-    expect(renderer!.root.findAllByType("SettingsSelect" as any).length).toBeGreaterThanOrEqual(6);
+    expect(renderer!.root.findAllByType("SettingsSwitch" as any)).toHaveLength(0);
+    const selects = renderer!.root.findAllByType("SettingsSelect" as any);
+    expect(selects.length).toBeGreaterThanOrEqual(6);
 
     // Toggle Phone preview width.
     const phoneTab = renderer!.root.findAllByProps({ accessibilityRole: "tab" })
@@ -111,17 +116,17 @@ describe("PreferencesScreen", () => {
     expect(mocks.frame).toHaveBeenLastCalledWith(expect.objectContaining({ mode: "context" }), undefined);
 
     // Concurrent save while first save is in flight is blocked by lock.
-    const switchControl = renderer!.root.findByType("SettingsSwitch" as any);
+    const granularitySelect = selects.find(({ props }) => props.label === "上下文时间线 · 粒度")!;
     await act(async () => {
-      switchControl.props.onValueChange(false);
-      switchControl.props.onValueChange(true);
+      granularitySelect.props.onValueChange("turn");
+      granularitySelect.props.onValueChange("step");
     });
     expect(settings.save).toHaveBeenCalledTimes(1);
     await act(async () => { finishSave(true); await Promise.resolve(); });
 
     // Rejected save surfaces error alert cleanly without unhandled rejection.
     settings.save.mockRejectedValueOnce(new Error("Write conflict"));
-    await act(async () => { switchControl.props.onValueChange(false); await Promise.resolve(); });
+    await act(async () => { granularitySelect.props.onValueChange("turn"); await Promise.resolve(); });
     const alert = renderer!.root.findByProps({ accessibilityRole: "alert" });
     expect(JSON.stringify(alert.findAllByType("Text" as any).map((t) => t.children))).toContain("Write conflict");
     await act(async () => alert.findByType("Pressable" as any).props.onPress());

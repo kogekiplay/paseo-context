@@ -268,15 +268,33 @@ export function timelineOf(value: unknown): ContextTimeline | null {
   return safe
 }
 
+function seqsOf(value: unknown): number[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const out: number[] = []
+  for (const item of value) {
+    if (typeof item !== 'number' || !Number.isFinite(item)) return undefined
+    out.push(item)
+  }
+  return out
+}
+
 function systemsOf(value: unknown): ContextTimeline['systems'] {
   const list = objectsOf<Record<string, unknown>>(value)
   const out: SystemPromptNode[] = []
   for (const entry of list) {
-    const { seq, time, tokens } = entry
+    const { seq, time, tokens, gone, seqs } = entry
     if (typeof seq !== 'number' || !Number.isFinite(seq)) continue
     if (typeof time !== 'number' || !Number.isFinite(time)) continue
     if (typeof tokens !== 'number' || !Number.isFinite(tokens)) continue
-    out.push({ seq, time, tokens })
+    const safeGone = typeof gone === 'number' && Number.isFinite(gone) ? gone : undefined
+    const safeSeqs = seqsOf(seqs)
+    out.push({
+      seq,
+      time,
+      tokens,
+      ...(safeGone !== undefined ? { gone: safeGone } : {}),
+      ...(safeSeqs !== undefined ? { seqs: safeSeqs } : {}),
+    })
   }
   return out.sort((a, b) => a.seq - b.seq)
 }
@@ -286,10 +304,12 @@ function systemsFastOk(value: unknown): boolean {
   if (!Array.isArray(value)) return false
   return value.every((entry) => {
     if (entry === null || typeof entry !== 'object') return false
-    const { seq, time, tokens } = entry as Record<string, unknown>
+    const { seq, time, tokens, gone, seqs } = entry as Record<string, unknown>
     return typeof seq === 'number' && Number.isFinite(seq)
       && typeof time === 'number' && Number.isFinite(time)
       && typeof tokens === 'number' && Number.isFinite(tokens)
+      && (gone === undefined || (typeof gone === 'number' && Number.isFinite(gone)))
+      && (seqs === undefined || (Array.isArray(seqs) && seqs.every(n => typeof n === 'number' && Number.isFinite(n))))
   })
 }
 

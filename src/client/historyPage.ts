@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react'
+import { invalidate } from './invalidation'
 import { makeRetentionCache } from './retention'
 import type {
   ClientCtx, ContentFetcher, ConversationNodeLike, HeaderFetcher,
@@ -180,9 +181,9 @@ export function watchHistoryFaces(ctx: ClientCtx): void {
 function rowsOf(response: unknown): readonly unknown[] {
   let payload: unknown = response
   if (payload !== null && typeof payload === 'object' && 'ok' in payload) {
-    const r = payload as { ok?: unknown; value?: unknown }
+    const r = payload as { ok?: unknown; value?: unknown; error?: unknown }
     if (r.ok !== true || r.value === null || typeof r.value !== 'object') {
-      throw new Error('history rpc failed')
+      throw new Error(typeof r.error === 'string' && r.error !== '' ? r.error : 'history rpc failed')
     }
     payload = r.value
   }
@@ -192,15 +193,34 @@ function rowsOf(response: unknown): readonly unknown[] {
   return rows
 }
 
-function pageReaderOf(addressOf: () => SessionAddressLike): ((seq: number) => Promise<unknown>) | undefined {
+const SYSTEM_SEQS_BATCH = 512
+
+const MAX_SYSTEM_SEQS_BATCHES = 32
+
+const REVISION_CHANGED_RE = /revision changed/i
+
+function sessionIdOf(address: SessionAddressLike): string {
+  return 'sessionId' in address ? address.sessionId : address.childSessionId
+}
+
+function isRevisionChangedError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error)
+  return REVISION_CHANGED_RE.test(message)
+}
+
+function pageReaderOf(
+  addressOf: () => SessionAddressLike,
+): ((seq: number, seqs?: readonly number[], revision?: number, signal?: AbortSignal) => Promise<unknown>) | undefined {
   const page = declaredPage
   if (page === undefined) return undefined
-  return (seq) => {
+  return (seq, seqs, revision, signal) => {
     return page({
       address: addressOf(),
       throughSeq: seq,
       beforeSeq: seq + 1,
-    }, new AbortController().signal)
+      ...(seqs !== undefined ? { seqs } : {}),
+      ...(revision !== undefined && revision > 0 ? { revision } : {}),
+    }, signal ?? new AbortController().signal)
   }
 }
 
@@ -210,10 +230,12 @@ export function makeContentFetcher(
   const read = pageReaderOf(addressOf)
   if (read === undefined) return undefined
   const cache = makeRetentionCache<number, ConversationNodeLike>('historyContent')
-  return async (seq) => {
+  return async (seq, signal) => {
     const hit = cache.get(seq)
     if (hit !== undefined) return hit
-    const node = pageNodesOf(rowsOf(await read(seq))).get(seq) ?? null
+    if (signal?.aborted) return null
+    const node = pageNodesOf(rowsOf(await read(seq, undefined, undefined, signal))).get(seq) ?? null
+    if (signal?.aborted) return null
     if (node !== null) cache.set(seq, node)
     return node
   }
@@ -252,18 +274,64 @@ export function makeHeaderFetcher(
 ): HeaderFetcher | undefined {
   const read = pageReaderOf(addressOf)
   if (read === undefined) return undefined
-  const cache = makeRetentionCache<number, HeaderEpochContent>('historyHeader')
-  return async (seq) => {
-    const hit = cache.get(seq)
+  const cache = makeRetentionCache<string, HeaderEpochContent>('historyHeader')
+  return async (seq, seqs, revision, signal) => {
+    const rev = revision ?? 0
+    const key = `${rev}:${seq}:${seqs ? seqs.join(',') : ''}`
+    const hit = cache.get(key)
     if (hit !== undefined) return hit
-    const rows = rowsOf(await read(seq))
+    if (signal?.aborted) return null
+    const readChecked = async (batch?: readonly number[]): Promise<readonly unknown[]> => {
+      try {
+        return rowsOf(await read(seq, batch, revision, signal))
+      } catch (error) {
+        if (!signal?.aborted && isRevisionChangedError(error)) {
+          const sessionId = sessionIdOf(addressOf())
+          if (sessionId !== '') {
+            invalidate('sessions', { sessionId, ...(revision !== undefined ? { revision } : {}) })
+          }
+        }
+        throw error
+      }
+    }
+    if (seqs !== undefined) {
+      const limit = SYSTEM_SEQS_BATCH * MAX_SYSTEM_SEQS_BATCHES
+      const capped = seqs.length > limit ? seqs.slice(0, limit) : seqs
+      const parts: string[] = []
+      let sawSystem = false
+      let truncated = false
+      for (let offset = 0; offset < capped.length; offset += SYSTEM_SEQS_BATCH) {
+        if (signal?.aborted) return null
+        const rows = await readChecked(capped.slice(offset, offset + SYSTEM_SEQS_BATCH))
+        if (signal?.aborted) return null
+        for (const entry of rows) {
+          const ev = eventOf(entry)
+          if (ev === null || ev.type !== 'system/message' || ev.seq !== seq) continue
+          if (ev.data.truncated === true) truncated = true
+          const content = headerContentOf(ev)
+          if (content?.system === undefined) continue
+          sawSystem = true
+          if (content.system !== '') parts.push(content.system)
+        }
+      }
+      if (signal?.aborted || !sawSystem) return null
+      const omitted = seqs.length - capped.length
+      let system = parts.join('\n\n')
+      if (omitted > 0) system += `${system === '' ? '' : '\n\n'}[truncated: ${omitted} system prompt entries omitted]`
+      else if (truncated && !system.endsWith('[truncated]')) system += `${system === '' ? '' : '\n\n'}[truncated]`
+      const combined: HeaderEpochContent = { system, tools: [] }
+      cache.set(key, combined)
+      return combined
+    }
+    const rows = await readChecked()
+    if (signal?.aborted) return null
     let picked: HeaderEpochContent | null = null
     for (const entry of rows) {
       const ev = eventOf(entry)
       if (ev === null || (ev.type !== 'request/header' && ev.type !== 'system/message')) continue
       const content = headerContentOf(ev)
       if (content === null) continue
-      cache.set(ev.seq, content)
+      cache.set(`${rev}:${ev.seq}:`, content)
       if (ev.seq === seq) picked = content
     }
     return picked

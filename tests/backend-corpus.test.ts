@@ -75,7 +75,7 @@ function expectEquivalent(actual: ReturnType<typeof overviewPage>, expected: Ret
   for (const [index, day] of days.entries()) cost(day.costUsd, oldDays[index].costUsd);
 }
 
-test.each(["today", "7d", "30d", "custom", "all"] as const)("matches the previous per-request Overview for range %s", (range) => {
+test.each(["today", "7d", "30d", "custom", "all"] as const)("matches per-request Overview accounting for range %s", (range) => {
   const { summaries, requests, shards } = fixture();
   const compact = [...shards.values()].map(({ summary }) => summary);
   const filters: Partial<Scope>[] = [{}, { day: today }, { day: shiftDayKey(today, -1)! }, { day: "2026-02-30" },
@@ -111,14 +111,14 @@ test("distinguishes request-day labels from windows when the local clock crosses
   `], { cwd: new URL("..", import.meta.url), timeout: 10_000, env: { ...process.env, TZ: "America/St_Johns" } });
 });
 
-// Reference implementation from before daily compaction.
+// Per-request reference for the same calendar windows as the daily ledger.
 const accountingTime = (request: LedgerRequest) => request.usageAt ?? request.time;
 function aggregatePerRequest(all: Summary[], requests: (id: string) => LedgerRequest[] | undefined, scope: Scope, scanned: number, failed: number, now = Date.now()) {
   const today = dayKeyOf(now) ?? "";
   const day = startOfDayKey(scope.day) === null ? "" : scope.day;
   const from = day || (scope.range === "custom" ? scope.start : scope.range === "all" ? ""
     : shiftDayKey(today, -(scope.range === "today" ? 0 : scope.range === "7d" ? 6 : 29)) ?? "");
-  const to = day || (scope.range === "custom" ? scope.end : "");
+  const to = day || (scope.range === "custom" ? scope.end : scope.range === "all" ? "" : today);
   const start = startOfDayKey(from) ?? 0;
   const end = startOfDayKey(shiftDayKey(to, 1) ?? "") ?? Infinity;
   const projectKey = (s: Summary) => s.agent.cwd || "__ungrouped__";

@@ -23,7 +23,7 @@ import { TextSection, schemaTextOf, RowToolbar, ToolSchema } from './browserTool
 import { revealRowInCard } from '../revealScroll'
 import { NodeContent, byCatOf, msgKindsOf } from './browserNodes'
 import type { RowKind } from './browserNodes'
-import { DNA_MIN_BAND, baseRequestOf, countOf, findRowByKey, nodeEstimateSize, safeIdPart, stepPickMatchesOf, stepPickOptionsOf, stepStampOf } from './browserHelpers'
+import { DNA_MIN_BAND, baseRequestOf, countOf, findRowByKey, headerContentKey, nodeEstimateSize, parseHeaderContentKey, safeIdPart, stepPickMatchesOf, stepPickOptionsOf, stepStampOf, systemContentKey } from './browserHelpers'
 export type { CatFocus } from './browserHelpers'
 export { stepStampOf } from './browserHelpers'
 import { useLinkedToggle } from './useLinkedToggle'
@@ -240,17 +240,16 @@ export function makeContextBrowser(
 
     const toolsElemOpen = (): boolean => openElem === 'tools' || (openElem !== null && openElem.startsWith('tool:'))
     const fetchHeader = props.fetchHeader
-    const headerSeq = shownView.header !== null ? shownView.header.seq : null
-    const systemSeq = shownView.system !== null ? shownView.system.seq : null
+    const detailRev = data.detailRev
     const sysOpen = shownView.system !== null && (openCat === 'system' || openElem === 'sys')
     const toolsOpen = shownView.header !== null && (openCat === 'tools' || toolsElemOpen())
-    const contentSeq = sysOpen ? systemSeq : toolsOpen ? headerSeq : null
-    const epoch = useFetchOnMiss(
-      contentSeq,
-      fetchHeader,
-      'paseo-context: header content fetch failed',
-      sessionScope,
-    )
+    const contentKey = sysOpen && shownView.system !== null
+      ? systemContentKey(shownView.system) : toolsOpen && shownView.header !== null ? headerContentKey(shownView.header) : null
+    const fetchHeaderKey = useMemo(() => fetchHeader === undefined ? undefined : (key: string, signal?: AbortSignal) => {
+      const req = parseHeaderContentKey(key)
+      return fetchHeader(req.seq, req.seqs, detailRev, signal)
+    }, [fetchHeader, detailRev])
+    const epoch = useFetchOnMiss(contentKey, fetchHeaderKey, 'paseo-context: header content fetch failed', `${sessionScope ?? ''}:${detailRev ?? ''}`)
     const headerContent = epoch.values
     const headerNote = fetchMissNote(t, fetchHeader, epoch.state, epoch.retry, 'browser.headerMetaOnly')
 
@@ -310,7 +309,7 @@ export function makeContextBrowser(
       if (openCat === null || openCat === 'system') return null
       if (openCat === 'tools') {
         const header = shownView.header
-        const content = header === null ? undefined : headerContent.get(header.seq)
+        const content = header === null ? undefined : headerContent.get(headerContentKey(header))
         const tokens = inc !== null ? inc.tokens.tools : breakdown.tools
         return {
           kind: 'tools' as const,
@@ -546,9 +545,9 @@ export function makeContextBrowser(
         { onHover, tabIndex: opts?.tabIndex, rowRef: opts?.rowRef })
 
     const systemPreviewOf = (sys: SystemPromptNode): string =>
-      headerContent.get(sys.seq)?.system?.replace(/\s+/g, ' ').trim().slice(0, 80) ?? ''
+      headerContent.get(systemContentKey(sys))?.system?.replace(/\s+/g, ' ').trim().slice(0, 80) ?? ''
     const systemBodyOf = (sys: SystemPromptNode): ReactNode => {
-      const content = headerContent.get(sys.seq)
+      const content = headerContent.get(systemContentKey(sys))
       if (content === undefined) return <div className="lc-br-note">{headerNote}</div>
       if (content.system === undefined) return <div className="lc-br-note">{t('browser.noSystem')}</div>
       return <TextSection label={catLabel('system')} text={content.system} rich={rich} lines={lineLabel} />
@@ -574,7 +573,7 @@ export function makeContextBrowser(
         if (sys === null) {
           return <div className="lc-br-note">{t(headers === null ? 'browser.noHeader' : 'browser.noEpoch')}</div>
         }
-        const content = headerContent.get(sys.seq)
+        const content = headerContent.get(systemContentKey(sys))
         if (content === undefined) return <div className="lc-br-note">{headerNote}</div>
         if (content.system === undefined) return <div className="lc-br-note">{t('browser.noSystem')}</div>
         return elemRow('sys', null, systemPreviewOf(sys), catTokensOf('system'), undefined,
@@ -590,7 +589,7 @@ export function makeContextBrowser(
           show: t('tool.jsonToggle'),
           hide: t('tool.jsonHide'),
         }
-        const content = headerContent.get(header.seq)
+        const content = headerContent.get(headerContentKey(header))
         const epochStamp = stampFor(header.seq)
         const model = catModel !== null && catModel.kind === 'tools' ? catModel.tools : null
         const toolctl = (
@@ -745,7 +744,7 @@ export function makeContextBrowser(
     const flatQ = rowQuery.trim().toLowerCase()
     const flatHeader = shownView.header
     const flatSys = shownView.system
-    const flatSysText = flatSys !== null ? headerContent.get(flatSys.seq)?.system ?? '' : ''
+    const flatSysText = flatSys !== null ? headerContent.get(systemContentKey(flatSys))?.system ?? '' : ''
     const flatTail: ReactElement[] = []
     let flatTailTokens = 0
     if (dna && flatHeader !== null && flatHeader.tools.some(tool =>

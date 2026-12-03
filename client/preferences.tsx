@@ -66,7 +66,7 @@ function PreferenceForm({ settings, copy, t, tab, setTab, ...props }: PluginSurf
   const select = <Key extends keyof Preferences,>(key: Key, label: string, choices: readonly { value: Extract<Preferences[Key], string>; label: string }[]) =>
     <SettingsSelect label={t(label)} value={values[key] as Extract<Preferences[Key], string>} options={choices}
       disabled={disabled} onValueChange={(value) => { void save({ [key]: value }).catch(() => {}); }} />;
-  const toggle = (key: "insightsEntry" | "fleetTab" | "defaultDurationCurve", label: string) =>
+  const toggle = (key: "insightsEntry" | "fleetTab", label: string) =>
     <SettingsSwitch label={t(label)} value={values[key]} disabled={disabled} onValueChange={(value) => { void save({ [key]: value }).catch(() => {}); }} />;
   const columns = !layout.compact && wide;
   const errorText = settings.saveError || saveFailure;
@@ -93,7 +93,6 @@ function PreferenceForm({ settings, copy, t, tab, setTab, ...props }: PluginSurf
           {select("defaultOverviewRange", "settings.overviewRange", options([["today", "ov.range.today"], ["7d", "ov.range.7d"], ["30d", "ov.range.30d"]]))}
           {select("defaultGranularity", "settings.gran", granularity)}
           {select("defaultTrendMode", "settings.mode", options([["total", "gran.total"], ["delta", "gran.delta"]]))}
-          {toggle("defaultDurationCurve", "settings.durationCurve")}
           {select("overviewAutoSteps", "settings.overviewAuto", [{ value: "off", label: t("settings.overviewAutoOff") },
             ...(["100", "200", "300"] as const).map((value) => ({ value, label: t("settings.overviewAutoSteps", { n: value }) }))])}
           {select("defaultDeltaBase", "settings.deltaBase", options([["step", "browser.base.step"], ["turn", "browser.base.turn"]]))}
@@ -148,7 +147,7 @@ function Preview({ values, compact, copy, t, ...props }: PluginSurfaceProps & { 
     previous.current = values;
     if (before.defaultOverviewRange !== values.defaultOverviewRange && values.insightsEntry) setPage("insights");
     else if (contextPage && (before.defaultPlacement !== values.defaultPlacement || before.defaultGranularity !== values.defaultGranularity
-      || before.defaultTrendMode !== values.defaultTrendMode || before.defaultDurationCurve !== values.defaultDurationCurve
+      || before.defaultTrendMode !== values.defaultTrendMode
       || before.overviewAutoSteps !== values.overviewAutoSteps || before.defaultDeltaBase !== values.defaultDeltaBase
       || before.defaultToolSort !== values.defaultToolSort || before.defaultFileSort !== values.defaultFileSort)) setPage(contextPage);
     else if (page !== selected) setPage(selected);

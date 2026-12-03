@@ -96,6 +96,8 @@ export interface StatsStepMetrics {
   readonly sourceId?: string
   readonly contentRevision?: string
   readonly usageSources?: UsageSources
+  readonly usageOnly?: boolean
+  readonly turnEndUnknown?: boolean
   readonly detailsState?: 'unloaded' | 'loading' | 'ready' | 'error'
   readonly timingSource?: 'session-estimate'
   readonly turn: number

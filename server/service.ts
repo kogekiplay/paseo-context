@@ -1,6 +1,7 @@
 import type { PaseoAgent, PaseoApi } from "@getpaseo/client";
 import { stat } from "node:fs/promises";
 import type { Agent, Request, Scope, Summary } from "../shared/contracts";
+import { dayKeyOf } from "../shared/core/days";
 import type { ContextFold } from "./fold";
 import { SessionReader, type ReadBodies, type ReadMedia } from "./reader";
 import { Pricing } from "./pricing";
@@ -302,10 +303,12 @@ export class ContextService {
     return overviewPage(this.aggregateCorpus(corpus, scope), offset);
   }
   async overviewForScreen(scope: Scope, offset: number, paseo: PaseoApi, revision: string) {
+    const now = Date.now();
+    const today = dayKeyOf(now);
     void this.pricing.refresh();
     let corpus = this.corpus ?? (this.scanning?.all.length ? this.scanning : null);
     if (corpus) {
-      if (Date.now() >= this.retryCorpusAt) void this.readCorpus(paseo).catch(() => {});
+      if (now >= this.retryCorpusAt) void this.readCorpus(paseo).catch(() => {});
     } else {
       const refresh = this.readCorpus(paseo);
       const signal = this.lifetime.signal;
@@ -331,7 +334,7 @@ export class ContextService {
     const running = this.scanning !== null;
     const refreshFailed = this.retryCorpusAt !== 0;
     const covered = corpus.all.length, remaining = corpus.scanned - covered - corpus.failed - corpus.unreadable;
-    const version = `${corpus.revision}:${running}:${this.retryCorpusAt}:${new Date().toDateString()}`;
+    const version = `${corpus.revision}:${running}:${this.retryCorpusAt}:${today ?? ""}`;
     const coverage = { complete: !corpus.running && remaining === 0 && corpus.failed === 0 && corpus.unreadable === 0, remaining,
       failed: corpus.failed, running: corpus.running, total: corpus.scanned, covered, unsupported: 0,
       unreadable: corpus.unreadable, failedSessions: corpus.failedSessions, unreadableSessions: corpus.unreadableSessions,
@@ -343,15 +346,15 @@ export class ContextService {
     const key = JSON.stringify(scope);
     let data = revision === version ? null : this.overviewCache.get(key) ?? null;
     if (revision !== version && !data) {
-      data = this.aggregateCorpus(corpus, scope);
+      data = this.aggregateCorpus(corpus, scope, now);
       if (this.overviewCache.size >= 12) this.overviewCache.delete(this.overviewCache.keys().next().value!);
       this.overviewCache.set(key, data);
     }
-    return { revision: version, coverage, refreshing: running, refreshFailed,
+    return { revision: version, today, coverage, refreshing: running, refreshFailed,
       data: data ? overviewPage(data, offset) : null };
   }
-  private aggregateCorpus(corpus: Corpus, scope: Scope) {
-    return aggregateScope(corpus.all, corpus.shards, scope, corpus.scanned, corpus.failed);
+  private aggregateCorpus(corpus: Corpus, scope: Scope, now?: number) {
+    return aggregateScope(corpus.all, corpus.shards, scope, corpus.scanned, corpus.failed, now);
   }
   async backfill(paseo: PaseoApi) {
     const corpus = await this.readCorpus(paseo, true);

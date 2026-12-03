@@ -4,6 +4,8 @@ export interface SystemPromptNode {
   seq: number
   time: number
   tokens: number
+  gone?: number
+  seqs?: number[]
 }
 
 export interface TimelineCounts {
@@ -151,15 +153,15 @@ export type DefaultToolSort = 'size' | 'count' | 'name'
 
 export type DefaultPlacement = 'all' | 'tab' | 'sidebar' | 'hide'
 
-export type InsightsEntry = 'show' | 'hide'
+export type ShowHide = 'show' | 'hide'
 
-export type DefaultDurationCurve = 'show' | 'hide'
+export type InsightsEntry = ShowHide
 
 export type OverviewAutoSteps = 'off' | '100' | '200' | '300'
 
 export type DefaultOverviewRange = 'today' | '7d' | '30d'
 
-export type FleetTab = 'show' | 'hide'
+export type FleetTab = ShowHide
 
 export interface PluginSettings {
   defaultPlacement: DefaultPlacement
@@ -169,7 +171,6 @@ export interface PluginSettings {
   defaultToolSort: DefaultToolSort
   defaultFileSort: DefaultFileSort
   insightsEntry: InsightsEntry
-  defaultDurationCurve: DefaultDurationCurve
   overviewAutoSteps: OverviewAutoSteps
   defaultOverviewRange: DefaultOverviewRange
   fleetTab: FleetTab
@@ -280,6 +281,11 @@ export interface ContextTimelineDetail extends SurfaceNodeWindow {
   commandsFloor?: number
   commandStats?: CommandStats
   spans?: TimingSpan[]
+}
+
+export interface RecentFacts {
+  requests: RequestRecord[]
+  events: ContextEventRecord[]
 }
 
 export type CommandStatus = 'running' | 'completed' | 'failed' | 'killed'
@@ -456,6 +462,7 @@ export interface RequestRecord extends SlimRequestRecord {
   skill?: number
   cacheRead?: number
   output?: number
+  tps?: number
   stepCount?: number
   net?: number
 }
@@ -697,7 +704,7 @@ export interface OverviewDaysValue {
   revision: string
   pricingReady: boolean
   days: OverviewDay[]
-  today?: string
+  today: string | null
 }
 
 export interface OverviewPageValue {

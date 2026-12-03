@@ -1,7 +1,8 @@
 import { emptyParts, type Agent, type Command, type ContextEvent, type ContextNode, type FileActivity, type Parts, type Request, type Summary, type Tally } from "../shared/contracts";
-import { estimateTextTokens } from "../shared/core/estimate";
+import { estimateSystemContent, estimateTextTokens } from "../shared/core/estimate";
 import { programsOfCommand } from "../shared/core/commands";
 import { opsOfCall, opBearingTool, patchFiles, IMAGE_FILE_EXT } from "../shared/core/fileOps";
+import type { CodexTurnEvent } from "./codex-turns";
 import { SessionFold, type UsageObservation } from "./meter";
 import { CollaborationLedger } from "./collaboration";
 import { messagesOf, toolKind, type Message } from "./normalize";
@@ -13,10 +14,24 @@ import { StatisticsSpans } from "./statistics-spans";
 import { createHash, randomUUID } from "node:crypto";
 import { goalOf, type WorkflowEvent } from "./workflow";
 
-interface PendingRequest { boundary: number; seq: number; parts: Parts; start: number; anchor: number }
+interface PendingRequest {
+  turn: number; boundary: number; seq: number; parts: Parts; start: number; timedStart: number; anchor: number; model: string;
+}
+interface RetiredRequest extends PendingRequest {
+  prompt: string; response: string; spanId?: string; endAt?: number; usageOnly?: true;
+}
+const retiredRequestBytes = (request: RetiredRequest) => 320 + stringBytes(request.prompt) + stringBytes(request.response)
+  + stringBytes(request.model) + stringBytes(request.spanId);
 type RequestTiming = Partial<Pick<Request,
-  "estimatedModelMs" | "estimatedTtftMs" | "estimatedModelStart" | "estimatedModelEnd" | "providerTiming">>;
+  "estimatedModelMs" | "estimatedTtftMs" | "estimatedTtftInvalid" | "estimatedModelStart" | "estimatedModelEnd" | "providerTiming">>;
 const nodeHash = (value: string) => createHash("sha256").update(value).digest("hex");
+const MAX_RETIRED_REQUESTS = 8;
+
+function elapsedMs(start: number, end: number): number | null {
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start <= 0 || end <= start) return null;
+  const ms = end - start;
+  return Number.isFinite(ms) ? ms : null;
+}
 
 export class ContextFold {
   readonly nodes: ContextNode[] = [];
@@ -40,21 +55,28 @@ export class ContextFold {
   humanInputs = 0;
   images = 0;
   private line = 0;
-  private turn = 0;
+  private otherTurn = 0;
+  private otherTurnIds = new Set<string>();
+  private codexModelTurn = 0;
   private active = emptyParts();
   private pending: PendingRequest | null = null;
+  // Aliases of a turn share the same retired step.
+  private retiredPending = new Map<number, RetiredRequest>();
+  private tentativeSnapshots = new Map<string, { turn: number; snapshot: RetiredRequest }>();
   private calls = new Map<string, { node: ContextNode; command?: Command; files: FileActivity[]; skill?: string;
     managed?: { action: string; taskId: string } }>();
   private toolCallCount = 0;
   private antigravityCalls?: AntigravityCalls;
   private requestIds = new Map<string, number>();
+  private requestTimedStarts = new Map<string, number>();
+  private turnInferredModels = new Map<number, Set<number>>();
   private claudeNodes = new Map<string, Map<string, number>>();
-  private turnIds = new Set<string>();
   private boundaryAt = 0;
   private boundaryLine = 0;
+  private boundaryFromUser = false;
   private lastAnchor = 0;
   private contextRequest = -1;
-  private contextFloor = 0;
+  private contextFloorSeq = 0;
   private nodeTurns: number[] = [];
   private background = new Map<string, Command>();
   private lastPrompt = "";
@@ -62,12 +84,16 @@ export class ContextFold {
   private slot = 2;
   private toolIntervals = new Map<string, { start: number; end: number; kind: "tools" }>();
   private toolDurations = new Map<string, number>();
+  private get turn() { return this.provider === "codex" ? this.meter.codexTurns.currentTurn : this.otherTurn; }
+  private get acceptsStepBoundary() {
+    return this.provider !== "codex" || this.meter.codexTurns.activeOpen || this.turn === 0;
+  }
   get revision() { return this.line; }
   get hasToolTiming() { return this.toolDurations.size > 0; }
   requestIndex(id: string) { return this.requestIds.get(id); }
   get residentBytes() {
     // Include index and array overhead and budget two bytes per retained character.
-    let bytes = 2048 + stringBytes(this.model) + stringBytes(this.lastPrompt)
+    let bytes = 2048 + stringBytes(this.model) + stringBytes(this.lastPrompt) + stringBytes(this.pending?.model)
       + this.nodeTurns.length * 8 + this.collaboration.residentBytes + this.statistics.residentBytes
       + this.meter.residentBytes + (this.antigravityCalls?.residentBytes ?? 0);
     for (const node of this.nodes) bytes += 240 + stringBytes(node.title) + stringBytes(node.preview)
@@ -82,17 +108,22 @@ export class ContextFold {
     for (const file of this.files) bytes += 128 + stringBytes(file.path) + stringBytes(file.tool);
     for (const command of this.commands) {
       bytes += 224 + stringBytes(command.command) + stringBytes(command.cwd) + stringBytes(command.tool)
-        + (command.outputNodes?.length ?? 0) * 8;
+        + stringBytes(command.description) + (command.outputNodes?.length ?? 0) * 8;
       for (const program of command.programs) bytes += 8 + stringBytes(program);
     }
     for (const epoch of this.toolEpochs) bytes += 96 + epoch.nodeIds.length * 8;
     for (const map of [this.tools, this.skills, this.programs]) bytes += stringIndexBytes(map.keys()) + map.size * 64;
-    for (const map of [this.requestIds, this.toolResults, this.toolDurations, this.background, this.toolIntervals, this.calls]) {
+    for (const map of [this.requestIds, this.requestTimedStarts, this.toolResults, this.toolDurations, this.background, this.toolIntervals, this.calls]) {
       bytes += stringIndexBytes(map.keys());
     }
+    bytes += this.requestTimedStarts.size * 8;
+    for (const indices of this.turnInferredModels.values()) bytes += 112 + indices.size * 40;
+    for (const pending of this.retiredPending.values()) bytes += retiredRequestBytes(pending);
+    bytes += stringIndexBytes(this.tentativeSnapshots.keys());
+    for (const { snapshot } of this.tentativeSnapshots.values()) bytes += 40 + retiredRequestBytes(snapshot);
     for (const call of this.calls.values()) bytes += 112 + call.files.length * 8 + stringBytes(call.skill)
       + stringBytes(call.managed?.action) + stringBytes(call.managed?.taskId);
-    bytes += this.toolIntervals.size * 64 + stringIndexBytes(this.turnIds) + stringIndexBytes(this.claudeNodes.keys());
+    bytes += this.toolIntervals.size * 64 + stringIndexBytes(this.otherTurnIds) + stringIndexBytes(this.claudeNodes.keys());
     for (const nodes of this.claudeNodes.values()) bytes += 80 + stringIndexBytes(nodes.keys());
     return bytes;
   }
@@ -114,9 +145,30 @@ export class ContextFold {
     this.events.push({ id: ord, ord, seq: this.line * 1_000_000, time: at, kind, title, detail, ...fields });
   }
   private observeModel(model: string, at: number) {
-    if (!model || model === this.model) return;
+    if (!model) return;
+    if (this.provider === "codex") this.codexModelTurn = this.meter.codexTurns.activeOpen ? this.turn : 0;
+    if (this.pending && !this.pending.model) this.pending.model = model;
+    if (model === this.model) return;
     if (this.model) this.event("model", at, model, `${this.model} → ${model}`);
     this.model = model;
+  }
+  private trackTurnInferredModel(turn: number, index: number) {
+    const indices = this.turnInferredModels.get(turn) ?? new Set<number>();
+    indices.add(index);
+    this.turnInferredModels.set(turn, indices);
+  }
+  private untrackTurnInferredModel(turn: number, index: number) {
+    const indices = this.turnInferredModels.get(turn);
+    if (indices?.delete(index) && indices.size === 0) this.turnInferredModels.delete(turn);
+  }
+  private syncTurnInferredModels(turn: number) {
+    const indices = this.turnInferredModels.get(turn);
+    if (turn <= 0 || !indices) return;
+    const inferred = this.meter.codexTurns.modelOf(turn);
+    // Every tracked request starts with the same model and is refreshed together.
+    const first = indices.values().next().value;
+    if (first === undefined || this.requests[first].model === inferred) return;
+    for (const index of indices) this.requests[index].model = inferred;
   }
   private compact(at: number) {
     for (const n of this.nodes) if (n.gone === undefined && n.category !== "system" && n.category !== "tools") {
@@ -129,16 +181,41 @@ export class ContextFold {
   }
   private resetContext() {
     this.contextTokens = null;
-    this.contextFloor = this.requests.length;
+    this.contextFloorSeq = this.line * 1_000_000;
     this.pending = null;
+    this.retiredPending.clear();
+    this.tentativeSnapshots.clear();
     this.lastAnchor = this.boundaryLine;
+    this.boundaryFromUser = false;
   }
-  private startRequest(at: number): PendingRequest {
+  private startRequest(at: number, allowBoundary = true, turn = this.turn): PendingRequest {
     const anchor = this.boundaryLine > this.lastAnchor ? this.boundaryLine : 0;
-    return { boundary: this.nodes.length, seq: this.line * 1_000_000 + 1, parts: { ...this.active },
-      start: anchor && this.boundaryAt > 0 ? this.boundaryAt : at, anchor };
+    const timedStart = allowBoundary && anchor > 0 && this.boundaryAt > 0 ? this.boundaryAt : 0;
+    const scopedModel = this.provider !== "codex" || this.codexModelTurn === turn || (this.codexModelTurn === 0 && turn === 1);
+    return { turn, boundary: this.nodes.length, seq: this.line * 1_000_000 + 1, parts: { ...this.active },
+      start: timedStart || at, timedStart, anchor, model: scopedModel ? this.model : "" };
   }
-  private add(message: Message, at: number, row: RecordValue, replayed: boolean, metadataOnly: boolean) {
+  private storeRetiredStep(turn: number, snapshot: RetiredRequest) {
+    this.retiredPending.delete(turn);
+    this.retiredPending.set(turn, snapshot);
+    if (this.retiredPending.size > MAX_RETIRED_REQUESTS) this.retiredPending.delete(this.retiredPending.keys().next().value!);
+  }
+  private retireCodexStep(turn: number, at: number, keepUserBoundary: boolean, trustedEnd: boolean) {
+    const pending = this.pending ?? (!keepUserBoundary && this.boundaryLine > this.lastAnchor
+      ? this.startRequest(at, true, turn) : null);
+    if (pending) {
+      const span = this.statistics.unclaimedCurrent(turn);
+      this.storeRetiredStep(turn, { ...pending, turn, spanId: span?.id,
+        endAt: trustedEnd && Number.isFinite(at) && at > 0 ? at : undefined,
+        prompt: span?.prompt || this.lastPrompt, response: this.responsePreview(pending.boundary, turn) });
+    }
+    if (!keepUserBoundary) {
+      this.lastAnchor = Math.max(this.lastAnchor, this.boundaryLine);
+      this.boundaryFromUser = false;
+    }
+    this.pending = null;
+  }
+  private add(message: Message, at: number, row: RecordValue, replayed: boolean, metadataOnly: boolean, allowBoundary: boolean, turn = this.turn) {
     if (!message.text && !message.tool && !message.images && !(message.callId
       && (this.antigravityCalls || message.category === "tool" && this.calls.has(message.callId)))) return;
     if (!replayed && this.provider === "timeline" && message.category === "calls"
@@ -165,15 +242,17 @@ export class ContextFold {
       }
     }
     if (!replayed && message.category === "user") this.lastPrompt = preview;
-    if (!replayed && ["assistant", "reasoning", "calls"].includes(message.category) && this.pending === null) {
-      this.pending = this.startRequest(at);
+    if (!replayed && turn === this.turn && this.acceptsStepBoundary
+      && ["assistant", "reasoning", "calls"].includes(message.category) && this.pending === null) {
+      this.pending = this.startRequest(at, allowBoundary);
     }
     const collaborationFailed = !replayed && this.collaboration.apply(message, this.nodes.length, at,
       ({ kind, title, ...fields }) => this.event(kind, at, title, "", fields));
     if (collaborationFailed && !message.error) message = { ...message, error: true };
     const imageTokens = 1024 * (message.images ?? 0);
-    const tokens = metadataOnly ? 0 : imageTokens
-      + (this.antigravityCalls || !imageTokens ? estimateTextTokens(message.text) : 0);
+    const tokens = metadataOnly ? 0 : message.category === "system"
+      ? estimateSystemContent([{ type: "text", text: message.text }])
+      : imageTokens + (this.antigravityCalls || !imageTokens ? estimateTextTokens(message.text) : 0);
     const node: ContextNode = {
       id: this.nodes.length, seq: this.line * 1_000_000 + this.slot++, line: this.line, block: message.block, category: message.category, time: at,
       tokens, title: message.title || message.category, preview,
@@ -245,7 +324,7 @@ export class ContextFold {
     }
     this.nodes.push(node);
     this.contentHashes[node.id] = nodeHash(message.text);
-    this.nodeTurns.push(this.turn);
+    this.nodeTurns.push(turn);
     this.active[message.category] += tokens;
     if (!replayed) {
       this.images += message.images ?? 0;
@@ -288,9 +367,11 @@ export class ContextFold {
     if (kind === "bash" || kind === "pwsh") {
       const cmd = text(args.cmd ?? args.command);
       if (cmd) {
+        const description = detachSlice(text(args.description ?? args.toolSummary).trim(), 240);
         const programs = programsOfCommand(cmd, kind).map((program) => detachSlice(program));
         for (const program of programs) this.tally(this.programs, program, at);
         command = { id: node.id, time: at, tool: name, command: detachSlice(cmd, 2000), cwd: text(args.workdir ?? args.cwd),
+          ...(description ? { description } : {}),
           programs, status: "running", exit: null, duration: null, outputNode: null };
         this.commands.push(command);
       }
@@ -307,9 +388,11 @@ export class ContextFold {
     if (message.callId) this.calls.set(message.callId, { node, command, files, managed, skill: skill === undefined ? undefined : detachSlice(skill) });
   }
 
-  private responsePreview(boundary: number) {
+  private responsePreview(boundary: number, turn?: number) {
     let preview = "", first = true;
     for (let index = boundary; index < this.nodes.length && preview.length < 240; index++) {
+      const nodeTurn = this.nodeTurns[index];
+      if (turn !== undefined && nodeTurn !== turn && !(turn === 1 && nodeTurn === 0)) continue;
       const node = this.nodes[index];
       if (node.category !== "assistant" && node.category !== "calls") continue;
       preview += (first ? "" : " · ") + node.preview;
@@ -318,44 +401,100 @@ export class ContextFold {
     return detachSlice(preview, 240);
   }
 
-  private request(observation: UsageObservation, at: number, model: string, timing: RequestTiming,
-    native?: { start: number; checkpoint: boolean }) {
+  private usageOnlyStep(turn: number): RetiredRequest {
+    return { turn, boundary: 0, seq: this.line * 1_000_000 + 1, usageOnly: true,
+      parts: emptyParts(), start: 0, timedStart: 0, anchor: 0, model: "", prompt: "", response: "" };
+  }
+
+  private updateContextPressure(index: number) {
+    const request = this.requests[index];
+    const seq = request.seq ?? 0;
+    // A reassigned response retains its ledger index but receives a new step sequence.
+    if (request.usageSources?.input === "reported" && seq >= this.contextFloorSeq
+      && seq >= (this.requests[this.contextRequest]?.seq ?? 0)) {
+      this.contextTokens = request.usage.input;
+      this.contextRequest = index;
+    }
+  }
+
+  private request(observation: UsageObservation, at: number, model: string, timing: RequestTiming, allowBoundary: boolean, historical: boolean,
+    native?: { start: number; timedStart: number; checkpoint: boolean }, retired?: RetiredRequest,
+    codexUsage?: Extract<CodexTurnEvent, { kind: "usage" }>) {
     const { id, usage, sources } = observation;
     const fields = usageKeys.filter((field) => sources[field] !== undefined);
     const previousIndex = this.requestIds.get(id);
     const index = previousIndex ?? this.requests.length;
-    if (!native?.checkpoint && sources.input === "reported" && index >= this.contextFloor && index >= this.contextRequest) {
-      this.contextTokens = usage.input;
-      this.contextRequest = index;
+    const previous = this.requests[index];
+    const reassigned = previous && codexUsage?.reassignedFrom !== undefined && previous.turn !== codexUsage.turn;
+    if (codexUsage?.reassignedFrom !== undefined) {
+      // This also signals explicit confirmation of a response that stays in its original turn.
+      const claimed = this.tentativeSnapshots.get(id);
+      this.tentativeSnapshots.delete(id);
+      if (reassigned && claimed && !this.retiredPending.has(claimed.turn)) this.storeRetiredStep(claimed.turn, claimed.snapshot);
     }
-    if (previousIndex !== undefined) {
-      const previous = this.requests[previousIndex];
+    if (previous && !reassigned) {
+      if (model) {
+        this.untrackTurnInferredModel(previous.turn, index);
+        previous.model = model;
+      }
       previous.usage = usage;
       previous.usageFields = fields;
       previous.usageSources = sources;
-      if (model) previous.model = model;
       if (!previous.usageAt && at > 0) previous.usageAt = at;
+      if (timing.estimatedModelMs !== undefined) {
+        delete previous.estimatedTtftMs;
+        delete previous.estimatedTtftInvalid;
+      }
       Object.assign(previous, timing);
+      const prevStepStart = this.requestTimedStarts.get(id) ?? 0;
       if (native || this.provider === "claude") {
         if (native && at > 0) previous.usageAt = at;
         previous.response = this.responsePreview(previous.boundary);
-        previous.duration = native ? timing.providerTiming?.modelMs ?? previous.duration : at > previous.time ? at - previous.time : null;
+        previous.duration = native ? timing.providerTiming?.modelMs ?? previous.duration
+          : elapsedMs(prevStepStart, at);
         this.pending = null;
       }
+      if (!historical && !native?.checkpoint) this.updateContextPressure(index);
       return;
     }
-    const pending = this.pending ?? this.startRequest(at);
-    const response = this.responsePreview(pending.boundary);
-    const start = native ? native.start || at : pending.start || at;
-    const duration = native ? timing.providerTiming?.modelMs ?? (at > start && start > 0 ? at - start : null)
-      : at > pending.start ? at - pending.start : null;
-    this.requests.push({ id, index: this.requests.length + 1, turn: Math.max(1, this.turn), time: start,
-      boundary: pending.boundary, seq: pending.seq, parts: pending.parts, usage, model: model || (native?.checkpoint ? "" : this.model),
-      duration, prompt: this.lastPrompt, response, costUsd: null, usageFields: fields, usageSources: sources,
-      ...(at > 0 ? { usageAt: at } : {}), ...timing });
-    this.requestIds.set(id, this.requests.length - 1);
-    this.lastAnchor = Math.max(this.lastAnchor, pending.anchor);
-    this.pending = null;
+    if (reassigned) {
+      this.untrackTurnInferredModel(previous.turn, index);
+      this.statistics.detachRequest(id);
+      if (historical) {
+        retired = this.usageOnlyStep(codexUsage.turn);
+        this.statistics.recordHistoricalUsage(this.line, codexUsage.turn, id);
+      }
+      model ||= codexUsage.reportedModel || "";
+      this.requestTimedStarts.delete(id);
+    }
+    const pending = retired ?? this.pending ?? this.startRequest(at, allowBoundary);
+    const response = retired?.response ?? this.responsePreview(pending.boundary, this.provider === "codex" ? pending.turn : undefined);
+    const stepStart = native ? native.timedStart : pending.timedStart;
+    const start = retired?.usageOnly ? 0 : native ? native.start || at : stepStart || pending.start || at;
+    if (!native && stepStart > 0) this.requestTimedStarts.set(id, stepStart);
+    const stepEnd = retired ? retired.endAt : at;
+    const duration = native ? timing.providerTiming?.modelMs ?? elapsedMs(native.timedStart, at)
+      : stepEnd === undefined ? null : elapsedMs(stepStart, stepEnd);
+    const turn = retired?.turn ?? Math.max(1, this.turn);
+    const snapshotModel = pending.model;
+    const inferredModel = this.provider === "codex" && turn > 0 && !model && !snapshotModel;
+    const stepModel = inferredModel ? this.meter.codexTurns.modelOf(turn)
+      : this.provider === "codex" ? snapshotModel : native?.checkpoint ? "" : snapshotModel || this.model;
+    const usageAt = reassigned && historical ? previous.usageAt ?? at : at;
+    const request: Request = { id, index: index + 1, turn, time: start,
+      boundary: pending.boundary, seq: pending.seq, parts: pending.parts, usage,
+      model: model || stepModel,
+      duration, prompt: retired?.prompt ?? this.lastPrompt, response, costUsd: null, usageFields: fields, usageSources: sources,
+      ...(retired || usageAt > 0 ? { usageAt } : {}), ...(retired?.usageOnly ? { usageOnly: true } : {}), ...timing };
+    if (previous) this.requests[index] = request;
+    else this.requests.push(request);
+    if (inferredModel) this.trackTurnInferredModel(turn, index);
+    this.requestIds.set(id, index);
+    if (!historical && !native?.checkpoint) this.updateContextPressure(index);
+    if (!retired) {
+      this.lastAnchor = Math.max(this.lastAnchor, pending.anchor);
+      this.pending = null;
+    }
   }
   apply(value: unknown, native?: AntigravityStep, metadataOnly = false) {
     this.line++;
@@ -365,14 +504,41 @@ export class ContextFold {
     const at = native?.at ?? timestamp(row.timestamp ?? row.createdAt ?? row.created_at);
     if (this.provider === "claude" && (row.isSidechain === true || row.isApiErrorMessage === true)) return;
     if (this.provider === "codex" || this.provider === "claude" || antigravity) this.meter.apply(row, this.line, native);
-    if (row.type === "turn_context") {
-      const turnId = text(p.turn_id) || `context:${this.line}`;
-      this.turnIds.add(turnId); this.turn = this.turnIds.size;
-      this.observeModel(text(p.model), at);
-      if (p.effort) this.event("mode", at, text(p.effort), "Reasoning effort");
+    const codexEvent = this.meter.lastCodexEvent;
+    const rowModel = text(p.model);
+    const settingsApplied = row.type === "event_msg" && p.type === "thread_settings_applied";
+    if (codexEvent) this.syncTurnInferredModels(codexEvent.turn);
+    else if (rowModel && settingsApplied && this.provider === "codex") this.syncTurnInferredModels(this.turn);
+    if (codexEvent?.kind === "start" && codexEvent.stale) return;
+    const codexUsage = codexEvent?.kind === "usage" ? codexEvent : undefined;
+    const codexClose = codexEvent?.kind === "close" ? codexEvent : undefined;
+    const taskStarted = row.type === "event_msg" && p.type === "task_started";
+    const turnStart = row.type === "turn_context" || taskStarted || codexEvent?.kind === "start";
+    if (codexEvent?.kind === "start" && codexEvent.opened) {
+      if (codexEvent.switched) {
+        // Only a user boundary that has not started the old pending step can carry into the new turn.
+        const keepUserBoundary = this.boundaryFromUser && this.boundaryLine > (this.pending?.anchor ?? this.lastAnchor);
+        if (!keepUserBoundary || this.pending) this.retireCodexStep(codexEvent.previousTurn, at, keepUserBoundary, false);
+      } else if (codexEvent.turn > 1) {
+        if (this.pending && this.pending.turn !== codexEvent.turn) this.pending = null;
+        if (!this.boundaryFromUser) this.lastAnchor = Math.max(this.lastAnchor, this.boundaryLine);
+      } else if (this.pending?.turn === 0) {
+        this.pending.turn = codexEvent.turn;
+      }
+    } else if (turnStart && this.provider !== "codex") {
+      const turnId = text(p.turn_id) || (row.type === "turn_context" ? `context:${this.line}` : "");
+      if (turnId) {
+        this.otherTurnIds.add(turnId);
+        this.otherTurn = this.otherTurnIds.size;
+      }
     }
-    if (row.type === "event_msg" && p.type === "task_started" && text(p.turn_id)) {
-      this.turnIds.add(text(p.turn_id)); this.turn = this.turnIds.size;
+    if (codexEvent?.kind === "start") {
+      const carriedModel = codexEvent.opened ? this.meter.codexTurns.modelOf(codexEvent.turn) : "";
+      this.observeModel(rowModel || carriedModel, at);
+    }
+    if (row.type === "turn_context") {
+      if (this.provider !== "codex") this.observeModel(rowModel, at);
+      if (p.effort) this.event("mode", at, text(p.effort), "Reasoning effort");
     }
     if (row.type === "event_msg" && p.type === "thread_rolled_back") {
       const n = Math.floor(count(p.num_turns));
@@ -395,23 +561,36 @@ export class ContextFold {
     if (row.type === "compacted" || (row.type === "system" && row.subtype === "compact_boundary")
       || (row.type === "compaction" && row.status === "completed") || checkpoint) this.compact(checkpoint ? agyUsageAt ?? at : at);
     const info = record(p.info);
-    if (count(info.model_context_window) > 0) this.contextWindow = count(info.model_context_window);
-    if (count(p.model_context_window) > 0) this.contextWindow = count(p.model_context_window);
+    const staleContextWindow = this.provider === "codex" && (
+      codexEvent?.stale === true || this.meter.lastCodexDuplicate
+      || row.type === "event_msg" && p.type === "token_count" && this.meter.codexTurns.historicalTurnAt(at) !== undefined
+    );
+    if (!staleContextWindow) {
+      if (count(info.model_context_window) > 0) this.contextWindow = count(info.model_context_window);
+      if (count(p.model_context_window) > 0) this.contextWindow = count(p.model_context_window);
+    }
     const providerTiming = this.meter.lastProviderTiming;
     const messages = antigravity ? antigravity.link(row, antigravityMessages(row, metadataOnly), this.line, native)
       : messagesOf(row, this.provider);
     const replayed = row.type === "compacted" && Array.isArray(p.replacement_history);
     const hasUser = !replayed && messages.some((message) => message.category === "user");
+    const previousCodexTurn = this.provider === "codex" && row.type === "response_item" && !hasUser
+      ? this.meter.codexTurns.historicalTurnAt(at) : undefined;
     if (hasUser) {
       this.humanInputs++;
-      if (this.provider !== "codex") this.turn++;
+      if (this.provider !== "codex") this.otherTurn++;
       if (antigravity) this.lastPrompt = "";
     }
-    if (this.provider === "claude" && row.type === "assistant" && text(record(row.message).id)) {
-      const previous = this.requestIds.get(text(record(row.message).id));
+    const claudeAssistant = this.provider === "claude" && row.type === "assistant";
+    const firstBlock = row.apiBlockIndex === undefined || row.apiBlockIndex === 0;
+    const allowBoundary = !claudeAssistant || firstBlock;
+    const messageId = claudeAssistant ? text(record(row.message).id) : "";
+    if (messageId) {
+      const previous = this.requestIds.get(messageId);
       const request = previous === undefined ? null : this.requests[previous];
-      this.pending = request ? { boundary: request.boundary, seq: request.seq!, parts: request.parts, start: request.time, anchor: 0 }
-        : this.pending ?? this.startRequest(at);
+      this.pending = request ? { turn: request.turn, boundary: request.boundary, seq: request.seq!, parts: request.parts, start: request.time,
+        timedStart: this.requestTimedStarts.get(messageId) ?? 0, anchor: 0, model: request.model }
+        : this.pending ?? this.startRequest(at, allowBoundary);
     }
     if (row.type === "turn_context" && Array.isArray(p.tools)) {
       for (const id of this.toolEpochs.at(-1)?.nodeIds ?? []) {
@@ -423,49 +602,74 @@ export class ContextFold {
     const firstNode = this.nodes.length;
     for (const message of messages) {
       const time = message.toolTimes?.end ?? providerTiming?.end ?? (checkpoint ? agyUsageAt : undefined) ?? at;
-      this.add(message, time, row, replayed, metadataOnly);
+      this.add(message, time, row, replayed, metadataOnly, allowBoundary, previousCodexTurn);
     }
     if (row.type === "turn_context" && Array.isArray(p.tools)) this.toolEpochs.push({
       seq: this.line * 1_000_000 + 1, time: at,
       nodeIds: this.nodes.slice(firstNode).filter((node) => node.category === "tools").map((node) => node.id),
     });
-    if (hasUser || !replayed && this.provider !== "timeline" && messages.some((message) => message.category === "tool")) {
+    const startsUnanchoredCodexStep = this.provider === "codex" && turnStart && at > 0
+      && (this.boundaryLine <= this.lastAnchor || this.boundaryAt <= 0);
+    if (startsUnanchoredCodexStep || hasUser || !replayed && previousCodexTurn === undefined && this.acceptsStepBoundary
+      && this.provider !== "timeline" && messages.some((message) => message.category === "tool")) {
       this.boundaryAt = at;
       this.boundaryLine = this.line;
+      this.boundaryFromUser = hasUser;
     }
     const stats = this.meter.stats;
     this.modelMs = stats.modelMs;
     const measured = this.meter.lastTiming;
     const timing: RequestTiming = providerTiming ? { providerTiming } : measured ? { estimatedModelMs: measured.modelMs, estimatedModelStart: measured.start,
-      estimatedModelEnd: measured.end, ...(measured.ttftMs === undefined ? {} : { estimatedTtftMs: measured.ttftMs }) } : {};
+      estimatedModelEnd: measured.end, ...(measured.ttftMs === undefined ? {} : { estimatedTtftMs: measured.ttftMs }),
+      ...(measured.ttftInvalid === true ? { estimatedTtftInvalid: true } : {}) } : {};
     const observation = this.meter.lastUsage;
+    const previousIndex = observation && codexUsage?.isCorrection ? this.requestIds.get(observation.id) : undefined;
+    const historicalUsage = codexUsage?.stale === true || codexUsage?.reassignedFrom === undefined
+      && previousIndex !== undefined && this.requests[previousIndex].usageOnly === true;
     const agyModel = antigravity ? text(row.model) : "";
     if (agyModel) this.observeModel(agyModel, at);
     if (observation) {
-      const model = antigravity ? agyModel : text(this.provider === "claude" ? record(row.message).model : p.model);
-      if (this.provider === "claude") this.observeModel(model, at);
+      const recordModel = antigravity ? agyModel : this.provider === "claude" ? text(record(row.message).model) : rowModel;
+      if (this.provider === "claude") this.observeModel(recordModel, at);
       if (checkpointRequest) this.pending = checkpointRequest;
+      let retired: RetiredRequest | undefined;
+      if (codexUsage?.stale && !codexUsage.isCorrection) {
+        const { turn } = codexUsage;
+        retired = this.retiredPending.get(turn) ?? this.usageOnlyStep(turn);
+        this.retiredPending.delete(turn);
+        // A newly routed historical modern response without a provider turn ID is provisional.
+        if (!retired.usageOnly && row.type === "token_usage_record" && !text(p.turn_id)) {
+          this.tentativeSnapshots.set(observation.id, { turn, snapshot: retired });
+        }
+        this.statistics.recordHistoricalUsage(this.line, turn, observation.id, retired.spanId);
+      }
       this.request(observation, antigravity ? agyUsageAt ?? providerTiming?.end ?? timestamp(row.completed_at) : at,
-        model, timing, antigravity ? { start: providerTiming?.start ?? at, checkpoint } : undefined);
+        recordModel, historicalUsage ? {} : timing, allowBoundary, historicalUsage,
+        antigravity ? { start: providerTiming?.start ?? at, timedStart: providerTiming?.start ?? 0, checkpoint } : undefined, retired, codexUsage);
     }
-    if (row.type === "event_msg" && p.type === "thread_settings_applied") this.observeModel(text(p.model), at);
+    if (settingsApplied) this.observeModel(rowModel, at);
     if (row.type === "goal/change") {
       const data = record(row.data);
       const goal = goalOf(data.operation, record(data.goal).objective);
       if (goal) this.event(goal.kind, at, goal.title, "", { count: goal.count });
     }
-    const close = row.type === "event_msg" && ["task_complete", "task_completed", "turn_aborted"].includes(text(p.type))
+    const taskClosed = row.type === "event_msg" && ["task_complete", "task_completed", "turn_aborted"].includes(text(p.type));
+    const close = taskClosed
       ? p.type === "turn_aborted" ? "abort" : "complete"
       : row.type === "system" && row.subtype === "turn_duration" ? "complete" : undefined;
     const statisticsAt = messages.reduce((latest, message) => Math.max(latest, message.toolTimes?.end ?? 0),
       Math.max(at, providerTiming?.end ?? 0, agyUsageAt ?? 0));
-    this.statistics.observe({ line: this.line, at: statisticsAt,
+    if (!historicalUsage && !codexClose?.stale && previousCodexTurn === undefined) this.statistics.observe({ line: this.line, at: statisticsAt,
       turn: this.turn, firstNode,
       nodes: replayed ? [] : this.nodes.slice(firstNode), requestId: observation?.id,
       responseKey: this.provider === "claude" && row.type === "assistant" ? text(record(row.message).id) || undefined : undefined,
-      turnStart: row.type === "turn_context" || row.type === "event_msg" && p.type === "task_started"
-        || !!antigravity && hasUser,
+      turnStart: turnStart || !!antigravity && hasUser,
       close: close ?? (antigravity && row.type === "ERROR_MESSAGE" ? "interrupt" : undefined) });
+    if (codexClose && !codexClose.stale) {
+      this.retireCodexStep(codexClose.turn, at, false, true);
+    } else if (codexClose?.turn && close === "abort") {
+      this.statistics.markHistoricalAbort(codexClose.turn, !(at > 0));
+    }
   }
   summary(agent: Agent, source: Summary["source"] = "native"): Summary {
     const s = this.meter.stats, usage = { ...this.meter.usage }, usageSources = { ...this.meter.usageSources };

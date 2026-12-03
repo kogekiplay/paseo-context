@@ -29,6 +29,7 @@ export const nodeSchema = z.object({
 export type ContextNode = z.infer<typeof nodeSchema>;
 const providerTimingSchema = z.object({
   modelMs: z.number().nonnegative().optional(), ttftMs: z.number().nonnegative().optional(),
+  ttftInvalid: z.boolean().optional(),
   start: z.number().optional(), end: z.number().optional(),
 });
 export type ProviderTiming = z.infer<typeof providerTimingSchema>;
@@ -39,7 +40,9 @@ export const requestSchema = z.object({
   usageFields: z.array(usageFieldSchema).optional(),
   usageSources: usageSourcesSchema.optional(),
   usageAt: z.number().optional(),
+  usageOnly: z.boolean().optional(),
   estimatedModelMs: z.number().nonnegative().optional(), estimatedTtftMs: z.number().nonnegative().optional(),
+  estimatedTtftInvalid: z.boolean().optional(),
   estimatedModelStart: z.number().optional(), estimatedModelEnd: z.number().optional(),
   providerTiming: providerTimingSchema.optional(),
 });
@@ -60,6 +63,7 @@ export const fileSchema = z.object({
 export type FileActivity = z.infer<typeof fileSchema>;
 export const commandSchema = z.object({
   id: z.number(), time: z.number(), tool: z.string(), command: z.string(), cwd: z.string(),
+  description: z.string().optional(),
   programs: z.array(z.string()), status: z.enum(["running", "completed", "failed", "killed"]),
   exit: z.number().nullable(), duration: z.number().nullable(), outputNode: z.number().nullable(),
   outputNodes: z.array(z.number()).optional(),
@@ -163,7 +167,6 @@ export const preferenceSchema = z.object({
   defaultDeltaBase: z.enum(["step", "turn"]).default("step"),
   defaultToolSort: z.enum(["size", "count", "name"]).default("size"),
   defaultFileSort: z.enum(["count", "lines", "latest", "path", "name"]).default("latest"),
-  defaultDurationCurve: z.boolean().default(true),
   overviewAutoSteps: z.enum(["off", "100", "200", "300"]).default("200"),
   balanceSource: z.enum(["account", "api"]).default("account"),
 });

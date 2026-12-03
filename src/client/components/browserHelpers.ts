@@ -1,5 +1,5 @@
 import type { Assembled } from '../../shared/assemble'
-import type { Category, RequestRecord, SurfaceNode } from '../../shared/types'
+import type { Category, HeaderRecord, RequestRecord, SurfaceNode, SystemPromptNode } from '../../shared/types'
 import type { DefaultDeltaBase } from '../settings'
 import type { RowKind } from './browserNodes'
 
@@ -112,3 +112,19 @@ export function stepStampOf(requests: RequestRecord[]): (itemSeq: number) => { t
 }
 
 export const DNA_MIN_BAND = 0.35
+
+export function systemContentKey(sys: SystemPromptNode): string {
+  return `sys:${sys.seq}:${(sys.seqs ?? [sys.seq]).join(',')}`
+}
+
+export function headerContentKey(header: HeaderRecord): string {
+  return `hdr:${header.seq}`
+}
+
+export function parseHeaderContentKey(key: string): { seq: number; seqs?: number[] } {
+  const [, rawSeq = '0', rawSeqs] = key.split(':')
+  const seq = Number(rawSeq)
+  if (!key.startsWith('sys:') || rawSeqs === undefined || rawSeqs === '') return { seq }
+  const seqs = rawSeqs.split(',').map(Number).filter(Number.isFinite)
+  return seqs.length > 0 ? { seq, seqs } : { seq }
+}
