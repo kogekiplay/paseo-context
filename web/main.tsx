@@ -1,5 +1,5 @@
 import { createRoot } from "react-dom/client";
-import { useSyncExternalStore } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { makeContextView } from "../src/client/components/contextView";
 import { makeFleetView } from "../src/client/components/fleetView";
 import { makeOverviewPanel } from "../src/client/components/overviewPanel";
@@ -16,7 +16,7 @@ import { modalStoreOf } from "../src/client/modalStore";
 import { makeRichText } from "../src/client/components/richText";
 import { parseFileAddress } from "./vendor/workspace-path/index.js";
 import type { ClientCtx } from "../src/client/services";
-import { action, call, send } from "./bridge";
+import { action, call, isHostMessage, isHtmlFrameNative, send } from "./bridge";
 import { makeStatisticsView } from "./statistics";
 import { reportedUsageOf } from "../shared/usage";
 import { hostMessage } from "./host-messages";
@@ -247,15 +247,25 @@ function App() {
 }
 function ImagePreview() {
   const image = useSyncExternalStore(subscribe, () => state.image);
+  const localeCode = useSyncExternalStore(subscribe, () => state.locale);
   const rich = Rich.useRichView(image?.text ?? "");
+  const [failedSrc, setFailedSrc] = useState("");
+  useEffect(() => { setFailedSrc(""); }, [image?.src]);
   if (!image) return null;
+  const zh = localeCode.startsWith("zh");
+  const remoteBlocked = image.text === undefined && isHtmlFrameNative() && /^https?:\/\//i.test(image.src);
+  const imageUnavailable = remoteBlocked || (image.text === undefined && (!image.src || failedSrc === image.src));
+  const fallbackMessage = remoteBlocked
+    ? (zh ? "当前原生容器安全策略不支持直接加载远程图片" : "Remote images cannot be loaded directly in this native container")
+    : (zh ? "无法加载此图片预览" : "Image preview unavailable");
   return <div className="lc-modal-backdrop" onClick={() => publish({ image: null })}>
     <div className="lc-modal-card" onClick={(event) => event.stopPropagation()} style={{ maxWidth: "95vw", maxHeight: "95vh" }}>
       <div className="lc-modal-head"><span className="lc-modal-title">{image.name}</span>
         {image.text !== undefined && rich.tools}<button className="lc-modal-close" aria-label={t("cmd.close")} onClick={() => publish({ image: null })}>×</button></div>
       {image.note && <div className="lc-detail-note">{image.note}</div>}
       {image.text !== undefined ? <div className="lc-modal-body" style={{ overflow: "auto" }}>{rich.body}</div>
-        : <img src={image.src} alt={image.name} style={{ maxWidth: "100%", maxHeight: "85vh", objectFit: "contain" }} />}
+        : imageUnavailable ? <div className="lc-detail-note" role="status">{fallbackMessage}</div>
+          : <img src={image.src} alt={image.name} onError={() => setFailedSrc(image.src)} style={{ maxWidth: "100%", maxHeight: "85vh", objectFit: "contain" }} />}
     </div>
   </div>;
 }
@@ -305,7 +315,8 @@ const loader = new PageLoader({
 });
 let modalSession: string | null = null, modalOff: (() => void) | null = null;
 window.addEventListener("message", (event) => {
-  if (event.source !== parent || event.data?.type !== "paseo-context:init" || event.data?.nonce !== (globalThis as any).__PASEO_CONTEXT_NONCE__) return;
+  const expectedNonce = (globalThis as any).__PASEO_CONTEXT_NONCE__;
+  if (!expectedNonce || !isHostMessage(event) || event.data?.type !== "paseo-context:init" || event.data?.nonce !== expectedNonce) return;
   const current = event.data.agentId || "";
   const mode = event.data.mode || "context";
   const nextLocale = event.data.locale || "en";

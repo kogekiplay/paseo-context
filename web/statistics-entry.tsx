@@ -1,7 +1,7 @@
 import { createRoot } from "react-dom/client";
 import { useSyncExternalStore } from "react";
 import type { ViewKit } from "../src/client/viewkit";
-import { action, call, send } from "./bridge";
+import { action, call, isHostMessage, send } from "./bridge";
 import { makeStatisticsView } from "./statistics";
 import { PageLoader } from "./page-loader";
 import { ImageUrlPool } from "./image-urls";
@@ -89,7 +89,8 @@ const loader = new PageLoader({
 });
 
 window.addEventListener("message", (event) => {
-  if (stopped || event.source !== parent || event.data?.type !== "paseo-context:init" || event.data?.nonce !== (globalThis as any).__PASEO_CONTEXT_NONCE__) return;
+  const expectedNonce = (globalThis as any).__PASEO_CONTEXT_NONCE__;
+  if (stopped || !expectedNonce || !isHostMessage(event) || event.data?.type !== "paseo-context:init" || event.data?.nonce !== expectedNonce) return;
   const current = event.data.agentId || "";
   const nextLocale = event.data.locale || "en";
   const preview = event.data.preview === true;

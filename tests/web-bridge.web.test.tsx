@@ -1,4 +1,7 @@
+import { act, create } from "react-test-renderer";
+import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { encodeHtmlFrameMessages, type HostChunkMessage } from "../client/native-html-frame";
 
 type Listener = (event: any) => void;
 
@@ -7,6 +10,8 @@ const savedGlobals = {
   parent: (globalThis as any).parent,
   history: (globalThis as any).history,
   MessageEvent: (globalThis as any).MessageEvent,
+  document: (globalThis as any).document,
+  ReactNativeWebView: (globalThis as any).ReactNativeWebView,
 };
 
 let listeners: Record<string, Listener[]> = {};
@@ -35,10 +40,12 @@ beforeEach(() => {
     type: string;
     data: unknown;
     source: unknown;
-    constructor(type: string, init: { data?: unknown; source?: unknown } = {}) {
+    origin: string;
+    constructor(type: string, init: { data?: unknown; source?: unknown; origin?: string } = {}) {
       this.type = type;
       this.data = init.data;
-      this.source = init.source;
+      this.source = init.source ?? null;
+      this.origin = init.origin ?? "";
     }
   };
   (globalThis as any).__PASEO_CONTEXT_NONCE__ = "nonce-1";
@@ -52,6 +59,7 @@ afterEach(() => {
   delete (globalThis as any).__PASEO_CONTEXT_ACK__;
   delete (globalThis as any).__PASEO_CONTEXT_RECEIVE__;
   delete (globalThis as any).__PASEO_CONTEXT_SEND__;
+  delete (globalThis as any).__paseoHtmlFrameReceive;
   for (const [key, value] of Object.entries(savedGlobals)) {
     if (value === undefined) delete (globalThis as any)[key];
     else (globalThis as any)[key] = value;
@@ -228,6 +236,338 @@ describe("web/bridge history transport & web/grammars backoff", () => {
     } finally {
       delete (globalThis as any).document;
       delete (globalThis as any).location;
+    }
+  });
+});
+
+describe("web/bridge HtmlFrame transport, origin checks, reverse 4 MiB guard & chunk reassembly", () => {
+  function setupHtmlFrameEnv(platform: "ios" | "android" = "ios", options: { sameParent?: boolean; errorBox?: { textContent: string } } = {}) {
+    (globalThis as any).__PASEO_CONTEXT_TRANSPORT__ = undefined;
+    (globalThis as any).__paseoHtmlFrameReceive = vi.fn();
+    (globalThis as any).ReactNativeWebView = { postMessage: vi.fn() };
+    const hostParent = options.sameParent ? (globalThis as any).window : { postMessage: vi.fn() };
+    (globalThis as any).parent = hostParent;
+    (globalThis as any).document = {
+      documentElement: { dataset: { paseoPlatform: platform } },
+      getElementById: (id: string) => (id === "pc-error" ? (options.errorBox ?? null) : null),
+    };
+    return hostParent;
+  }
+
+  test("isHostMessage enforces strict source/origin rules across web iframe, HtmlFrame, and non-redefinable parent fallback", async () => {
+    // 1. Web iframe (not HtmlFrame): accepts parent only, rejects non-parent even with empty origin.
+    (globalThis as any).__PASEO_CONTEXT_TRANSPORT__ = undefined;
+    const hostWin = { postMessage: vi.fn() };
+    (globalThis as any).parent = hostWin;
+    (globalThis as any).document = { documentElement: { dataset: {} } };
+    const bridge = await import("../web/bridge");
+    expect(bridge.isHtmlFrameNative()).toBe(false);
+    expect(bridge.isHostMessage(new MessageEvent("message", { source: hostWin as any, origin: "https://host" }))).toBe(true);
+    expect(bridge.isHostMessage(new MessageEvent("message", { source: null, origin: "" }))).toBe(false);
+    expect(bridge.isHostMessage(new MessageEvent("message", { source: (globalThis as any).window, origin: "" }))).toBe(false);
+
+    // 2. HtmlFrame normal mode: send() prefers parent.postMessage over ReactNativeWebView; accepts hostParent.
+    const hostParent = setupHtmlFrameEnv("ios");
+    expect(bridge.isHtmlFrameNative()).toBe(true);
+    bridge.send({ type: "paseo-context:ready", nonce: "nonce-1" });
+    expect(hostParent.postMessage).toHaveBeenCalledWith({ type: "paseo-context:ready", nonce: "nonce-1" }, "*");
+    expect((globalThis as any).ReactNativeWebView.postMessage).not.toHaveBeenCalled();
+    expect(bridge.isHostMessage(new MessageEvent("message", { source: hostParent as any, origin: "" }))).toBe(true);
+
+    // 3. HtmlFrame fallback when event.source is null or parent === window: requires origin === "".
+    expect(bridge.isHostMessage(new MessageEvent("message", { source: null, origin: "" }))).toBe(true);
+    expect(bridge.isHostMessage(new MessageEvent("message", { source: null, origin: "https://evil.invalid" }))).toBe(false);
+    expect(bridge.isHostMessage(new MessageEvent("message", { source: {} as any, origin: "" }))).toBe(false);
+
+    setupHtmlFrameEnv("android", { sameParent: true });
+    expect(bridge.isHostMessage(new MessageEvent("message", { source: {} as any, origin: "" }))).toBe(true);
+    expect(bridge.isHostMessage(new MessageEvent("message", { source: {} as any, origin: "https://evil.invalid" }))).toBe(false);
+
+    // Wrong nonce or empty nonce is always rejected by message listener.
+    const req = bridge.call("ping", {});
+    emit("message", new MessageEvent("message", {
+      source: null,
+      origin: "",
+      data: { type: "paseo-context:result", nonce: "wrong-nonce", id: 1, value: "bad" },
+    }));
+    emit("message", new MessageEvent("message", {
+      source: null,
+      origin: "https://evil.invalid",
+      data: { type: "paseo-context:result", nonce: "nonce-1", id: 1, value: "evil" },
+    }));
+    emit("message", new MessageEvent("message", {
+      source: null,
+      origin: "",
+      data: { type: "paseo-context:result", nonce: "nonce-1", id: 1, value: "good" },
+    }));
+    await expect(req).resolves.toBe("good");
+  });
+
+  test("reassembles encoded 8 MiB base64, backslashes, CJK, and emoji chunks (including out-of-order)", async () => {
+    const hostParent = setupHtmlFrameEnv("ios");
+    const bridge = await import("../web/bridge");
+
+    const payloads = [
+      "data:image/png;base64," + "A".repeat(10_500_000),
+      { rows: ["\\".repeat(2_000_000), "中文🚀".repeat(400_000)] },
+    ];
+    let cid = 0;
+    for (const expectedValue of payloads) {
+      const promise = bridge.call("fetch", {});
+      const sent = hostParent.postMessage.mock.calls.at(-1)![0];
+      const encoded = encodeHtmlFrameMessages(
+        { type: "paseo-context:result", nonce: "nonce-1", id: sent.id, value: expectedValue },
+        "nonce-1",
+        () => `cid-${++cid}`,
+      );
+      expect(encoded.ok).toBe(true);
+      if (!encoded.ok) throw new Error(encoded.error);
+      const frames = [...(encoded.frames as HostChunkMessage[])].reverse(); // out-of-order!
+      for (const frame of frames) {
+        emit("message", new MessageEvent("message", { source: hostParent as any, origin: "", data: frame }));
+      }
+      await expect(promise).resolves.toEqual(expectedValue);
+    }
+  });
+
+  test("handles chunk errors: absolute 30s TTL, duplicates, conflicting total, group eviction, malformed JSON, abort, and pagehide", async () => {
+    vi.useFakeTimers();
+    const hostParent = setupHtmlFrameEnv("android");
+    const bridge = await import("../web/bridge");
+
+    // 1. Absolute 30s TTL (subsequent chunk at 20s does NOT extend TTL past 30s).
+    const ttlReq = bridge.call("slow-chunk", {});
+    const ttlId = hostParent.postMessage.mock.calls.at(-1)![0].id;
+    emit("message", new MessageEvent("message", {
+      source: hostParent as any, origin: "",
+      data: { type: "paseo-context:host-chunk", nonce: "nonce-1", cid: "g-ttl", id: ttlId, index: 0, total: 3, part: '{"type":' },
+    }));
+    await vi.advanceTimersByTimeAsync(20_000);
+    emit("message", new MessageEvent("message", {
+      source: hostParent as any, origin: "",
+      data: { type: "paseo-context:host-chunk", nonce: "nonce-1", cid: "g-ttl", id: ttlId, index: 1, total: 3, part: '"paseo-context:result"' },
+    }));
+    const ttlExpect = expect(ttlReq).rejects.toThrow("chunk reassembly timed out");
+    await vi.advanceTimersByTimeAsync(10_001);
+    await ttlExpect;
+
+    // 2. Duplicate chunk rejects immediately.
+    const dupReq = bridge.call("dup", {});
+    const dupId = hostParent.postMessage.mock.calls.at(-1)![0].id;
+    emit("message", new MessageEvent("message", {
+      source: hostParent as any, origin: "",
+      data: { type: "paseo-context:host-chunk", nonce: "nonce-1", cid: "g-dup", id: dupId, index: 0, total: 2, part: "a" },
+    }));
+    emit("message", new MessageEvent("message", {
+      source: hostParent as any, origin: "",
+      data: { type: "paseo-context:host-chunk", nonce: "nonce-1", cid: "g-dup", id: dupId, index: 0, total: 2, part: "a" },
+    }));
+    await expect(dupReq).rejects.toThrow("Duplicate native bridge chunk");
+
+    // 3. Conflicting total rejects immediately.
+    const conflictReq = bridge.call("conflict", {});
+    const conflictId = hostParent.postMessage.mock.calls.at(-1)![0].id;
+    emit("message", new MessageEvent("message", {
+      source: hostParent as any, origin: "",
+      data: { type: "paseo-context:host-chunk", nonce: "nonce-1", cid: "g-conf", id: conflictId, index: 0, total: 2, part: "a" },
+    }));
+    emit("message", new MessageEvent("message", {
+      source: hostParent as any, origin: "",
+      data: { type: "paseo-context:host-chunk", nonce: "nonce-1", cid: "g-conf", id: conflictId, index: 1, total: 3, part: "b" },
+    }));
+    await expect(conflictReq).rejects.toThrow("Conflicting native bridge chunk metadata");
+
+    // 3b. Conflicting id on an existing cid with malformed index/total MUST reject BOTH A and B (m1).
+    const reqA = bridge.call("conflict-a", {});
+    const idA = hostParent.postMessage.mock.calls.at(-1)![0].id;
+    const reqB = bridge.call("conflict-b", {});
+    const idB = hostParent.postMessage.mock.calls.at(-1)![0].id;
+    emit("message", new MessageEvent("message", {
+      source: hostParent as any, origin: "",
+      data: { type: "paseo-context:host-chunk", nonce: "nonce-1", cid: "g-cross", id: idA, index: 0, total: 2, part: "a" },
+    }));
+    emit("message", new MessageEvent("message", {
+      source: hostParent as any, origin: "",
+      data: { type: "paseo-context:host-chunk", nonce: "nonce-1", cid: "g-cross", id: idB, index: -1, total: 999, part: 123 as any },
+    }));
+    await expect(reqA).rejects.toThrow("Conflicting native bridge chunk metadata");
+    await expect(reqB).rejects.toThrow("Conflicting native bridge chunk metadata");
+
+    // 4. Malformed JSON & mismatched inner result reject immediately.
+    const badJsonReq = bridge.call("bad-json", {});
+    const badJsonId = hostParent.postMessage.mock.calls.at(-1)![0].id;
+    emit("message", new MessageEvent("message", {
+      source: hostParent as any, origin: "",
+      data: { type: "paseo-context:host-chunk", nonce: "nonce-1", cid: "g-bad", id: badJsonId, index: 0, total: 1, part: "{not-json" },
+    }));
+    await expect(badJsonReq).rejects.toThrow("Malformed chunked native bridge response");
+
+    // 5. Concurrent group eviction (> 8 groups evicts oldest and rejects its RPC immediately).
+    const groupPromises: Promise<any>[] = [];
+    const groupIds: number[] = [];
+    for (let i = 0; i < 9; i++) {
+      groupPromises.push(bridge.call("multi", { i }));
+      groupIds.push(hostParent.postMessage.mock.calls.at(-1)![0].id);
+    }
+    const evictedCheck = expect(groupPromises[0]).rejects.toThrow("chunk buffer evicted");
+    for (let i = 0; i < 9; i++) {
+      emit("message", new MessageEvent("message", {
+        source: hostParent as any, origin: "",
+        data: { type: "paseo-context:host-chunk", nonce: "nonce-1", cid: `grp-${i}`, id: groupIds[i], index: 0, total: 2, part: "{" },
+      }));
+    }
+    await evictedCheck;
+
+    // 6. AbortSignal and pagehide clean up buffered chunks and reject cleanly.
+    const controller = new AbortController();
+    const abortedReq = bridge.call("abortable", {}, { signal: controller.signal });
+    const abortedId = hostParent.postMessage.mock.calls.at(-1)![0].id;
+    emit("message", new MessageEvent("message", {
+      source: hostParent as any, origin: "",
+      data: { type: "paseo-context:host-chunk", nonce: "nonce-1", cid: "g-abort", id: abortedId, index: 0, total: 2, part: "{" },
+    }));
+    controller.abort();
+    await expect(abortedReq).rejects.toThrow("Request aborted");
+
+    emit("pagehide", { type: "pagehide" });
+    await Promise.allSettled(groupPromises);
+  });
+
+  test("pre-checks page->host payloads over 4 MiB in HtmlFrame mode and reports clipboard.write errors to #pc-error", async () => {
+    const errorBox = { textContent: "" };
+    const hostParent = setupHtmlFrameEnv("ios", { errorBox });
+    const bridge = await import("../web/bridge");
+
+    // Generic > 4 MiB RPC immediately rejects without posting.
+    await expect(bridge.call("bootstrap", { blob: "x".repeat(4_200_000) })).rejects.toThrow("Payload exceeds native bridge limit");
+    expect(hostParent.postMessage).not.toHaveBeenCalled();
+
+    // Non-serializable payload immediately rejects without posting.
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+    await expect(bridge.call("bootstrap", circular)).rejects.toThrow("Payload exceeds native bridge limit");
+    expect(hostParent.postMessage).not.toHaveBeenCalled();
+
+    // Oversized clipboard.write immediately rejects AND displays message in #pc-error!
+    await expect(bridge.call("clipboard.write", { text: "y".repeat(4_200_000) })).rejects.toThrow("Payload exceeds native bridge limit");
+    expect(errorBox.textContent).toBe("Payload exceeds native bridge limit");
+    expect(hostParent.postMessage).not.toHaveBeenCalled();
+
+    // m2: oversized send() returns false without posting, and oversized action() writes to #pc-error!
+    errorBox.textContent = "";
+    expect(bridge.send({ type: "paseo-context:status", nonce: "nonce-1", blob: "z".repeat(4_200_000) })).toBe(false);
+    expect(hostParent.postMessage).not.toHaveBeenCalled();
+    bridge.action("openExternal", { url: "https://example.invalid/" + "u".repeat(4_200_000) });
+    expect(hostParent.postMessage).not.toHaveBeenCalled();
+    expect(errorBox.textContent).toBe("Payload exceeds native bridge limit");
+  });
+
+  test("m3: ImagePreview resets failedSrc on close so reopening the same image retries loading, and blocks remote https in HtmlFrame", async () => {
+    (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+    const savedNavDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    const savedRaf = (globalThis as any).requestAnimationFrame;
+    let renderedTree: ReactNode = null;
+    let openImageFn: ((sessionId: string, attachment: { attachmentId: string; name?: string }) => Promise<boolean>) | null = null;
+    const hostParent = setupHtmlFrameEnv("ios");
+    (globalThis as any).document = {
+      hidden: false,
+      documentElement: { dataset: { paseoPlatform: "ios" } },
+      body: { toggleAttribute: () => {}, setAttribute: () => {}, removeAttribute: () => {}, style: { background: "" } },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      getElementById: (id: string) => (id === "root" ? {} : null),
+    };
+    Object.defineProperty(globalThis, "navigator", { configurable: true, writable: true, value: {} });
+    (globalThis as any).requestAnimationFrame = (cb: () => void) => { cb(); return 1; };
+
+    vi.doMock("react-dom/client", () => ({
+      createRoot: () => ({ render: (node: ReactNode) => { renderedTree = node; }, unmount: () => {} }),
+    }));
+    vi.doMock("../src/client/components/contextView", () => ({
+      makeContextView: (ctx: any) => {
+        openImageFn = ctx.get("uiConversation").openImage;
+        return () => "ContextView";
+      },
+    }));
+    vi.doMock("../src/client/components/fleetView", () => ({ makeFleetView: () => () => "FleetView" }));
+    vi.doMock("../src/client/components/overviewPanel", () => ({ makeOverviewPanel: () => () => "Overview" }));
+    vi.doMock("../src/client/components/settingsCard", () => ({ makePluginConfigCard: () => () => "Settings" }));
+    vi.doMock("../src/client/components/contextModal", () => ({ makeContextModal: () => () => "Modal" }));
+    vi.doMock("../src/client/components/richText", () => ({ makeRichText: () => ({ useRichView: () => ({ tools: null, body: null }) }) }));
+    vi.doMock("../web/statistics", () => ({ makeStatisticsView: () => () => "Stats" }));
+    vi.doMock("../src/client/historyPage", () => ({ watchHistoryFaces: () => {} }));
+    vi.doMock("../.tmp/web/tailwind.css", () => ({}));
+
+    let tree: ReturnType<typeof create> | null = null;
+    try {
+      await import("../web/main");
+      await act(async () => { tree = create(renderedTree as any); });
+      await act(async () => {
+        emit("message", new MessageEvent("message", {
+          source: hostParent as any,
+          origin: "",
+          data: { type: "paseo-context:init", nonce: "nonce-1", agentId: "a1", mode: "context", locale: "en", platform: "ios", preferences: {} },
+        }));
+      });
+      // Open a data: image, trigger img onError -> fallback appears; close -> reopen SAME src -> img renders again!
+      const open1 = openImageFn!("a1", { attachmentId: "att1", name: "photo.png" });
+      const imgReq1 = hostParent.postMessage.mock.calls.at(-1)![0];
+      await act(async () => {
+        emit("message", new MessageEvent("message", {
+          source: hostParent as any, origin: "",
+          data: { type: "paseo-context:result", nonce: "nonce-1", id: imgReq1.id, value: "data:image/png;base64,AA==" },
+        }));
+        await open1;
+      });
+      const img1 = tree!.root.findByType("img" as any);
+      await act(async () => img1.props.onError());
+      expect(tree!.root.findAllByType("img" as any)).toHaveLength(0);
+
+      // Close modal via close button, then reopen the exact same data URL.
+      const closeBtn = tree!.root.findByProps({ className: "lc-modal-close" });
+      await act(async () => closeBtn.props.onClick());
+      const open2 = openImageFn!("a1", { attachmentId: "att1", name: "photo.png" });
+      const imgReq2 = hostParent.postMessage.mock.calls.at(-1)![0];
+      await act(async () => {
+        emit("message", new MessageEvent("message", {
+          source: hostParent as any, origin: "",
+          data: { type: "paseo-context:result", nonce: "nonce-1", id: imgReq2.id, value: "data:image/png;base64,AA==" },
+        }));
+        await open2;
+      });
+      expect(tree!.root.findAllByType("img" as any)).toHaveLength(1);
+
+      // Remote https:// image under HtmlFrame shows fallback instead of <img>.
+      const closeBtn2 = tree!.root.findByProps({ className: "lc-modal-close" });
+      await act(async () => closeBtn2.props.onClick());
+      const open3 = openImageFn!("a1", { attachmentId: "att2", name: "remote.png" });
+      const imgReq3 = hostParent.postMessage.mock.calls.at(-1)![0];
+      await act(async () => {
+        emit("message", new MessageEvent("message", {
+          source: hostParent as any, origin: "",
+          data: { type: "paseo-context:result", nonce: "nonce-1", id: imgReq3.id, value: "https://cdn.example.invalid/a.png" },
+        }));
+        await open3;
+      });
+      expect(tree!.root.findAllByType("img" as any)).toHaveLength(0);
+      expect(tree!.root.findByProps({ className: "lc-detail-note" }).children.join("")).toContain("Remote images cannot be loaded");
+    } finally {
+      emit("pagehide", { type: "pagehide" });
+      if (tree) await act(async () => tree?.unmount());
+      vi.doUnmock("react-dom/client");
+      vi.doUnmock("../src/client/components/contextView");
+      vi.doUnmock("../src/client/components/fleetView");
+      vi.doUnmock("../src/client/components/overviewPanel");
+      vi.doUnmock("../src/client/components/settingsCard");
+      vi.doUnmock("../src/client/components/contextModal");
+      vi.doUnmock("../src/client/components/richText");
+      vi.doUnmock("../web/statistics");
+      vi.doUnmock("../src/client/historyPage");
+      vi.doUnmock("../.tmp/web/tailwind.css");
+      if (savedNavDesc) Object.defineProperty(globalThis, "navigator", savedNavDesc);
+      else delete (globalThis as any).navigator;
+      if (savedRaf === undefined) delete (globalThis as any).requestAnimationFrame;
+      else (globalThis as any).requestAnimationFrame = savedRaf;
     }
   });
 });

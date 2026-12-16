@@ -442,11 +442,22 @@ describe("Native upstream UI container", () => {
     await act(async () => { resolveStaleRpc({ stale: true }); await Promise.resolve(); });
     expect(mocks.dispatch.mock.calls.some(([, , args]) => String(args[0]).includes('"stale":true'))).toBe(false);
 
-    // Resumed Android WebView restarts history seq from 1 (ready) and rpc id from 1 -> MUST be accepted & ACKed!
+    // Resumed Android WebView rotates nonce, rejects old nonce, and restarts history seq from 1 with new nonce!
     const resumedView = renderer!.root.findAllByType("RNCWebView" as any)[0];
+    const resumedNonce = /__PASEO_CONTEXT_NONCE__="([^"]+)"/.exec(resumedView.props.source.html)![1];
+    expect(resumedNonce).not.toBe(nonce);
+
+    // Stale nonce on resumed view must NOT initialize or run RPC.
     mocks.dispatch.mockClear();
-    await act(async () => resumedView.props.onLoadingStart({ nativeEvent: { url: `${resumedView.props.source.baseUrl}#paseo-context=1:${readyEncoded}` } }));
-    await act(async () => resumedView.props.onLoadingStart({ nativeEvent: { url: `${resumedView.props.source.baseUrl}#paseo-context=2:${rpcEncoded}` } }));
+    await act(async () => resumedView.props.onLoadingStart({ nativeEvent: { url: `${resumedView.props.source.baseUrl}#paseo-context=9:${readyEncoded}` } }));
+    expect(mocks.dispatch.mock.calls.some(([, , args]) => String(args[0]).includes("paseo-context:init"))).toBe(false);
+
+    // Fresh nonce restarts seq from 1 (ready) and rpc id from 1 -> MUST be accepted & ACKed!
+    const resumedReadyEncoded = encodeURIComponent(JSON.stringify({ type: "paseo-context:ready", nonce: resumedNonce }));
+    const resumedRpcEncoded = encodeURIComponent(JSON.stringify({ type: "paseo-context:rpc", nonce: resumedNonce, id: 1, route: "bootstrap", payload: {} }));
+    mocks.dispatch.mockClear();
+    await act(async () => resumedView.props.onLoadingStart({ nativeEvent: { url: `${resumedView.props.source.baseUrl}#paseo-context=1:${resumedReadyEncoded}` } }));
+    await act(async () => resumedView.props.onLoadingStart({ nativeEvent: { url: `${resumedView.props.source.baseUrl}#paseo-context=2:${resumedRpcEncoded}` } }));
     const scripts = mocks.dispatch.mock.calls.map(([, , args]) => String(args[0]));
     expect(scripts.some((s) => s.includes('__PASEO_CONTEXT_ACK__?.("1")'))).toBe(true);
     expect(scripts.some((s) => s.includes("paseo-context:init"))).toBe(true);
@@ -557,5 +568,56 @@ describe("Native upstream UI container", () => {
     const backScripts = mocks.dispatch.mock.calls.map(([, , args]) => String(args[0]));
     expect(backScripts.some((s) => s.includes('__PASEO_CONTEXT_ACK__?.("1")'))).toBe(true);
     expect(backScripts.some((s) => s.includes('"locale":"zh-CN"'))).toBe(true);
+  });
+
+  test("stale legacy Android RNCWebView callbacks after reload never ACK, pollute seq=1 dedupe, or fail new view, while releasing navigation locks", async () => {
+    mocks.platform.OS = "android";
+    const root = await mount({ mode: "context" });
+    const oldView = root.findByType("RNCWebView" as any);
+    const oldNonce = /__PASEO_CONTEXT_NONCE__="([^"]+)"/.exec(oldView.props.source.html)![1];
+    const oldBaseUrl = oldView.props.source.baseUrl;
+    const oldStart = oldView.props.onLoadingStart;
+    const oldProgress = oldView.props.onLoadingProgress;
+    const oldFinish = oldView.props.onLoadingFinish;
+    const oldError = oldView.props.onLoadingError;
+    const oldShouldStart = oldView.props.onShouldStartLoadWithRequest;
+
+    // Trigger locale switch so a new RNCWebView instance mounts with a fresh nonce.
+    mocks.locale = "en-US";
+    await act(async () => {
+      renderer!.update(createElement(QueryClientProvider, { client: queryClient },
+        createElement(NativeFrame, { ...baseProps, mode: "context" } as any)));
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
+
+    const newView = renderer!.root.findByType("RNCWebView" as any);
+    const newNonce = /__PASEO_CONTEXT_NONCE__="([^"]+)"/.exec(newView.props.source.html)![1];
+    expect(newNonce).not.toBe(oldNonce);
+
+    // Fire ALL stale callbacks from old RNCWebView instance (including seq=1 and onLoadingError).
+    mocks.dispatch.mockClear();
+    mocks.module.shouldStartLoadWithLockIdentifier.mockClear();
+    const staleFrame = encodeURIComponent(JSON.stringify({ type: "paseo-context:ready", nonce: oldNonce }));
+    await act(async () => {
+      oldStart({ nativeEvent: { url: `${oldBaseUrl}#paseo-context=1:${staleFrame}` } });
+      oldProgress({ nativeEvent: { url: `${oldBaseUrl}#paseo-context=1:${staleFrame}` } });
+      oldFinish({ nativeEvent: { url: oldBaseUrl, title: "Paseo Context error: stale" } });
+      oldError({ nativeEvent: { description: "Stale WebView crashed" } });
+      oldShouldStart({ nativeEvent: { url: oldBaseUrl, lockIdentifier: 99 } });
+    });
+
+    // Zero ACK injections, new view remains mounted, and stale nav lock is explicitly released with false.
+    expect(mocks.dispatch).not.toHaveBeenCalled();
+    expect(renderer!.root.findAllByType("RNCWebView" as any)).toHaveLength(1);
+    expect(mocks.module.shouldStartLoadWithLockIdentifier).toHaveBeenCalledWith(false, 99);
+
+    // New instance seq=1 MUST still be accepted (not polluted by stale seq=1)!
+    const freshReady = encodeURIComponent(JSON.stringify({ type: "paseo-context:ready", nonce: newNonce }));
+    await act(async () => newView.props.onLoadingStart({
+      nativeEvent: { url: `${newView.props.source.baseUrl}#paseo-context=1:${freshReady}` },
+    }));
+    const scripts = mocks.dispatch.mock.calls.map(([, , args]) => String(args[0]));
+    expect(scripts.some((s) => s.includes('__PASEO_CONTEXT_ACK__?.("1")'))).toBe(true);
+    expect(scripts.some((s) => s.includes(`"nonce":"${newNonce}"`))).toBe(true);
   });
 });
